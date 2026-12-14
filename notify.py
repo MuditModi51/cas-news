@@ -408,6 +408,7 @@ def ntfy_send(topic, title, body, click=None, tags="newspaper", prio="3"):
     for _ in range(3):
         try:
             urllib.request.urlopen(req, timeout=15).read()
+            wp_all()
             return True
         except urllib.error.HTTPError as e:
             if e.code != 429:
@@ -418,6 +419,120 @@ def ntfy_send(topic, title, body, click=None, tags="newspaper", prio="3"):
             log("send failed:", type(e).__name__)
             time.sleep(3)
     return False
+
+
+# ---- 20.24: notifications with no app (Web Push): after each message to
+# ntfy, an empty push to the devices that chose it (WEBPUSH secret: the
+# dashboard's VAPID key and the devices' push addresses); each device then
+# reads the message from ntfy itself.
+import base64  # noqa: E402
+import hashlib  # noqa: E402
+import secrets  # noqa: E402
+# ---- Web Push (VAPID, RFC 8292) in plain Python: P-256 ECDSA (ES256) ----
+_WP_P = 2 ** 256 - 2 ** 224 + 2 ** 192 + 2 ** 96 - 1
+_WP_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+_WP_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+_WP_G = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+         0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
+
+
+def _wp_add(P, Q):
+    """Affine point addition on P-256 (None is the point at infinity)."""
+    if P is None:
+        return Q
+    if Q is None:
+        return P
+    p = _WP_P
+    if P[0] == Q[0]:
+        if (P[1] + Q[1]) % p == 0:
+            return None
+        lam = (3 * P[0] * P[0] - 3) * pow(2 * P[1], p - 2, p) % p
+    else:
+        lam = (Q[1] - P[1]) * pow(Q[0] - P[0], p - 2, p) % p
+    x = (lam * lam - P[0] - Q[0]) % p
+    return x, (lam * (P[0] - x) - P[1]) % p
+
+
+def _wp_mul(k, P):
+    R = None
+    while k:
+        if k & 1:
+            R = _wp_add(R, P)
+        P = _wp_add(P, P)
+        k >>= 1
+    return R
+
+
+def _wp_b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+def wp_keys():
+    """A new VAPID key pair: (private number as hex, public key as the
+    browser wants it - 65 bytes, base64url)."""
+    d = secrets.randbelow(_WP_N - 1) + 1
+    x, y = _wp_mul(d, _WP_G)
+    return "%064x" % d, _wp_b64u(b"\x04" + x.to_bytes(32, "big") +
+                                 y.to_bytes(32, "big"))
+
+
+def wp_jwt(priv_hex, aud, sub, hours=12):
+    """The signed VAPID token (ES256) for one push service."""
+    d = int(priv_hex, 16)
+    head = _wp_b64u(b'{"typ":"JWT","alg":"ES256"}')
+    body = _wp_b64u(json.dumps({"aud": aud, "exp": int(time.time()) +
+                                int(hours * 3600), "sub": sub},
+                               separators=(",", ":")).encode())
+    msg = (head + "." + body).encode("ascii")
+    z = int.from_bytes(hashlib.sha256(msg).digest(), "big")
+    while True:
+        k = secrets.randbelow(_WP_N - 1) + 1
+        r = _wp_mul(k, _WP_G)[0] % _WP_N
+        s = pow(k, _WP_N - 2, _WP_N) * (z + r * d) % _WP_N
+        if r and s:
+            break
+    return head + "." + body + "." + _wp_b64u(r.to_bytes(32, "big") +
+                                               s.to_bytes(32, "big"))
+
+
+def wp_send(endpoint, priv_hex, pub_b64, sub, ttl=43200, urgency="high"):
+    """One push with no payload (the page's service worker then fetches the
+    message itself). (http status, short reason); 404/410 = subscription gone."""
+    u = urllib.parse.urlparse(str(endpoint or ""))
+    if u.scheme != "https" or not u.netloc:
+        return 0, "not a push address"
+    tok = wp_jwt(priv_hex, "%s://%s" % (u.scheme, u.netloc), sub)
+    req = urllib.request.Request(endpoint, data=b"", method="POST", headers={
+        "TTL": str(int(ttl)), "Urgency": urgency, "Content-Length": "0",
+        "Authorization": "vapid t=%s, k=%s" % (tok, pub_b64)})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, ""
+    except urllib.error.HTTPError as e:
+        try:
+            why = e.read()[:160].decode("utf-8", "replace")
+        except Exception:
+            why = ""
+        return e.code, why
+    except Exception as e:
+        return 0, str(e)[:80]
+
+
+WP = {}
+
+
+def wp_all():
+    if not WP.get("eps"):
+        return 0
+    n = 0
+    for ep in WP["eps"]:
+        code, why = wp_send(ep, WP["priv"], WP["pub"], WP.get("sub") or
+                            "mailto:capital-compass@users.noreply.github.com")
+        if code in (200, 201, 202):
+            n += 1
+        else:
+            log("push failed:", code, why[:60])
+    return n
 
 
 def to_english(t):
@@ -924,6 +1039,13 @@ def main():
         cfg = json.loads(os.environ.get("WATCH") or "{}")
     except ValueError:
         cfg = {}
+    try:
+        w = json.loads(os.environ.get("WEBPUSH") or "{}")
+        if isinstance(w, dict) and w.get("priv") and w.get("eps"):
+            WP.update(w)
+            log("devices with no app:", len(w["eps"]))
+    except ValueError:
+        pass
     Bot(topic, cfg, os.environ.get("GEMINI_KEY", "").strip()).run()
     return 0
 
