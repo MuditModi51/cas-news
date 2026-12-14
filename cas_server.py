@@ -169,7 +169,7 @@ MACRO_WORDS = [
     "bond yield", "interest rate", "stimulus", "policy", "sector", "circuit",
 ]
 
-VERSION = "20.23"
+VERSION = "20.24"
 
 # Always shown
 INDICES = [
@@ -1033,7 +1033,7 @@ CHG_SKIP = {"saved", "note", "savedAt", "rev", "ts", "_t", "updated",
              "lastSave", "fy"}
 CHG_NAMES = {"cas_state.json": "Table and settings", "accounts.json": "Accounts",
               "accounts_ui.json": "Accounts look", "portfolio.json": "Portfolio",
-              "alerts.json": "Alerts"}
+              "alerts.json": "Alerts", "tax.json": "Taxes"}
 
 
 def chg_path():
@@ -1210,6 +1210,8 @@ def _chg_io(fname):
         return portfolio_load, portfolio_save
     if fname == "alerts.json":
         return (lambda: _read_json(ALERT_FILE, None)), _chg_alerts_write
+    if fname == "tax.json":               # 20.24
+        return tax_load, _chg_tax_write
     return None, None
 
 
@@ -1227,10 +1229,23 @@ def chg_action(data):
     act = str(data.get("action") or "")
     if act == "open":
         p = profile_read()
-        if p.get("hash") and not pw_check(str(data.get("password") or ""),
-                                          p.get("salt"), p.get("hash")):
+        pid = getattr(REQ, "pid", None) or ACTIVE["pid"]
+        pw = str(data.get("password") or "")
+        okk = not p.get("hash")
+        if not okk and isinstance(data.get("wa"), dict):
+            okk = wa_login(data["wa"], pid)      # 20.24: Touch ID / Face ID
+        if not okk and pw:
+            okk = pw_check(pw, p.get("salt"), p.get("hash"))
+            if not okk:                          # 20.24: the master password
+                a = admin_read()
+                okk = bool(a.get("masterHash")) and pw_check(
+                    pw.strip().upper(), a.get("masterSalt"),
+                    a.get("masterHash"))
+        if not okk:
             time.sleep(1.0)
-            return {"ok": False, "error": "That is not the password."}
+            return {"ok": False, "error": "That did not open it - your "
+                    "profile password, Touch ID / Face ID, or the master "
+                    "password."}
         k = secrets.token_hex(12)
         CHG_KEYS.clear()
         CHG_KEYS[k] = time.time() + 1800
@@ -3554,6 +3569,33 @@ def gemini_log(what, asked, answer):
             del GEMINI_RELAY["queue"][:-200]
 
 
+def gemini_log_rows(q="", limit=400):
+    """20.24: the Gemini log, newest first: the administrator's own (every
+    copy using his key) where he is the administrator, else this profile's.
+    q filters (any word, any column)."""
+    try:
+        admin = is_admin_copy()
+    except Exception:
+        admin = False
+    lp = os.path.join(os.path.dirname(HERE), "Gemini log.csv") if admin \
+        else os.path.join(os.path.dirname(PATHS["state"]), "gemini_log.csv")
+    rows = []
+    for p in (lp + ".old", lp):
+        try:
+            with open(p, newline="", encoding="utf-8", errors="replace") as f:
+                rows += [r for r in csv.reader(f) if r and r[0] != "When"]
+        except OSError:
+            pass
+    words = [w for w in str(q or "").lower().split() if w]
+    if words:
+        rows = [r for r in rows if all(w in " ".join(r).lower()
+                                       for w in words)]
+    total = len(rows)
+    rows = [(r + [""] * 5)[:5] for r in rows[::-1][:limit]]
+    return {"ok": True, "rows": rows, "total": total, "file": lp,
+            "admin": admin}
+
+
 def gemini_relay_loop():
     time.sleep(90)
     while STATS["running"]:
@@ -3693,17 +3735,36 @@ OLLAMA_LIKE = ("gemma", "qwen", "llama", "mistral", "phi")
 
 
 def _ollama_pull():
-    OLLAMA["pulling"] = True
+    """20.24: streamed, so the progress shows (percent) and a fetch that
+    stops moving for 5 minutes - the Mac slept, the network dropped - ends
+    with its reason instead of saying "fetching" for ever. Ollama keeps
+    what it had: the next try carries on from there (once an hour)."""
+    OLLAMA.update(pulling=True, pct=None, pullAt=time.time(), error="")
     try:
         req = urllib.request.Request(
             OLLAMA["url"] + "/api/pull", method="POST",
             data=json.dumps({"model": OLLAMA_DEFAULT,
-                             "stream": False}).encode(),
+                             "stream": True}).encode(),
             headers={"Content-Type": "application/json"})
-        urllib.request.urlopen(req, timeout=3600).read()
+        r = urllib.request.urlopen(req, timeout=300)   # 5 min with no news
+        last = ""
+        for line in r:
+            try:
+                j = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if j.get("error"):
+                raise RuntimeError(str(j["error"])[:80])
+            last = str(j.get("status") or last)
+            if j.get("total") and j.get("completed") is not None:
+                OLLAMA["pct"] = int(100 * j["completed"] / j["total"])
+            OLLAMA["pullAt"] = time.time()
+        if last != "success":
+            raise RuntimeError("stopped at: %s" % (last or "no reply"))
         OLLAMA["error"] = ""
     except Exception as e:
         OLLAMA["error"] = "fetching %s: %s" % (OLLAMA_DEFAULT, str(e)[:80])
+        OLLAMA["failAt"] = time.time()
     finally:
         OLLAMA["pulling"] = False
         OLLAMA["at"] = 0
@@ -3725,7 +3786,8 @@ def ollama_model():
     pick = next((n for k in OLLAMA_LIKE for n in names
                  if n.lower().startswith(k)), names[0] if names else "")
     OLLAMA["model"] = pick
-    if not pick and not OLLAMA["pulling"]:
+    if not pick and not OLLAMA["pulling"] and \
+            time.time() - OLLAMA.get("failAt", 0) > 3600:
         threading.Thread(target=_ollama_pull, daemon=True).start()
     return pick
 
@@ -3754,7 +3816,9 @@ def ollama_status():
     m = ollama_model()
     return {"installed": OLLAMA["up"], "model": m,
             "pulling": OLLAMA["pulling"], "error": OLLAMA["error"],
-            "want": OLLAMA_DEFAULT}
+            "want": OLLAMA_DEFAULT, "pct": OLLAMA.get("pct"),
+            "moving": OLLAMA["pulling"] and time.time() - OLLAMA.get(
+                "pullAt", 0) < 300}
 
 
 # 20.15: every question to Gemini goes into the Gemini log - including
@@ -3802,18 +3866,238 @@ def _gem_logged(fn):
     return wrap
 
 
+# ---------------------------------------------------------------------------
+# 20.24: FREE BACKUP AI SERVICES - tried, in this order, when every Gemini
+# model has failed (busy, quota used up, too slow), before the backup AI on
+# this Mac. All free, none asks for a card (checked 9 Dec 2026):
+#   Gemma - Google's open model, on the SAME key as Gemini but its own
+#           allowance (nothing to set up);
+#   Groq, OpenRouter (its free models), Cloudflare Workers AI, Hugging Face
+#           - each needs a free key of his own (Profile -> Backup AI).
+# Not used: GitHub Models (GitHub closed it on 30 July 2026), Cerebras and
+# Mistral (they now ask for a card). A service that answers "busy" or
+# "quota" is tried last for a while; a key it refuses is said plainly.
+# ---------------------------------------------------------------------------
+AIK_FILE = os.path.join(DATA_DIR, "ai_keys.json")
+AI_PROVIDERS = [
+    {"id": "gemma", "name": "Gemma (Google - the same key as Gemini)",
+     "models": ["gemma-4-26b-a4b-it", "gemma-4-31b-it"]},
+    {"id": "groq", "name": "Groq", "url": "https://api.groq.com/openai/v1",
+     "models": ["openai/gpt-oss-120b", "qwen/qwen3.8-27b",
+                "openai/gpt-oss-20b"]},
+    {"id": "openrouter", "name": "OpenRouter (free models)",
+     "url": "https://openrouter.ai/api/v1",
+     "models": ["openrouter/free", "google/gemma-4-31b-it:free",
+                "nvidia/nemotron-3.5-lightning:free"]},
+    {"id": "cloudflare", "name": "Cloudflare Workers AI",
+     "url": "https://api.cloudflare.com/client/v4/accounts/%s/ai/v1",
+     "models": ["@cf/openai/gpt-oss-120b",
+                "@cf/meta/llama-3.3-70b-instruct-fp8-fast"]},
+    {"id": "hf", "name": "Hugging Face", "url": "https://router.huggingface.co/v1",
+     "models": ["openai/gpt-oss-120b", "Qwen/Qwen3.8-27B"]},
+]
+AI_BY = {p["id"]: p for p in AI_PROVIDERS}
+AI_STATE = {}          # id -> {"busy": until, "error": "", "ok": time}
+AI_LAST = {"by": "", "name": "", "at": 0}
+AIK_LOCK = threading.Lock()
+
+
+def aik_read():
+    d = _read_json(AIK_FILE, {})
+    return d if isinstance(d, dict) else {}
+
+
+def aik_key(pid):
+    if pid == "gemma":
+        return GEMINI.get("key") or ""
+    return str(aik_read().get(pid) or "").strip()
+
+
+def aik_save(pid, key):
+    """Saves (or with "" removes) the key of one backup service, then asks
+    it one tiny question so he knows at once whether it works."""
+    if pid not in AI_BY or pid == "gemma":
+        return {"ok": False, "error": "Unknown service"}
+    key = re.sub(r"\s", "", str(key or ""))[:300]
+    if key and pid == "cloudflare" and ":" not in key:
+        return {"ok": False, "error": "For Cloudflare paste the Account ID, "
+                "a colon, then the API token (ACCOUNTID:TOKEN)."}
+    if key and not re.fullmatch(r"[A-Za-z0-9_:.\-]{16,300}", key):
+        return {"ok": False, "error": "That does not look like a key - copy "
+                "it again from the page."}
+    with AIK_LOCK:
+        d = aik_read()
+        if key:
+            d[pid] = key
+        else:
+            d.pop(pid, None)
+        _write_json(AIK_FILE, d)
+    AI_STATE.pop(pid, None)
+    if not key:
+        return {"ok": True, "removed": True}
+    text, why = ai_one(pid, "Reply with the single word OK.", timeout=25)
+    AI_STATE[pid] = {"ok": time.time()} if text else {
+        "error": why, "busy": time.time() + 120 if why.startswith("busy")
+        else 0}
+    return {"ok": bool(text), "tested": True,
+            "error": "" if text else why or "no answer"}
+
+
+def _ai_http(url, body, headers, timeout):
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                 method="POST", headers=dict(
+                                     {"Content-Type": "application/json",
+                                      "User-Agent": "capital-compass"},
+                                     **headers))
+    try:
+        d = json.loads(urllib.request.urlopen(req, timeout=timeout).read()
+                       .decode("utf-8", "replace"))
+        return d, ""
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode("utf-8", "replace"))
+            msg = msg.get("error") if isinstance(msg, dict) else msg
+            msg = (msg.get("message") if isinstance(msg, dict) else str(
+                msg or ""))[:100]
+        except Exception:
+            msg = ""
+        if e.code == 429:
+            return None, "busy (429: its free allowance is used up for now)"
+        if e.code in (401, 403):
+            return None, "key refused (%s)%s" % (e.code, " - " + msg if msg
+                                                 else "")
+        if e.code == 404:
+            return None, "model not offered (404)"
+        if e.code >= 500:
+            return None, "busy (%s)" % e.code
+        return None, "error %s%s" % (e.code, " - " + msg if msg else "")
+    except Exception as e:
+        return None, "busy (%s)" % (str(e)[:60] or "no answer")
+
+
+def ai_one(pid, prompt, system=None, timeout=30, messages=None):
+    """One backup service, its models in turn: (text, why)."""
+    p = AI_BY[pid]
+    key = aik_key(pid)
+    if not key:
+        return None, "no key"
+    msgs = messages or [{"role": "user", "content": prompt}]
+    if system:
+        msgs = [{"role": "system", "content": system}] + msgs
+    why = ""
+    t0 = time.time()
+    for model in p["models"]:
+        if time.time() - t0 > timeout:
+            break
+        left = min(20, max(8, timeout - (time.time() - t0)))   # per model
+        if pid == "gemma":
+            # Gemma has no "system" part: the instructions lead the text
+            text = "\n\n".join(("%s" % m["content"]) if m["role"] != "assistant"
+                                else "(Earlier answer) %s" % m["content"]
+                                for m in msgs)
+            d, why = _ai_http(
+                "https://generativelanguage.googleapis.com/v1beta/models/%s"
+                ":generateContent" % model,
+                {"contents": [{"role": "user", "parts": [{"text": text}]}],
+                 "generationConfig": {"temperature": 0.2}},
+                {"X-goog-api-key": key}, left)
+            if d:
+                parts = (((d.get("candidates") or [{}])[0].get("content")
+                          or {}).get("parts") or [])
+                out = " ".join(x.get("text", "") for x in parts
+                               if not x.get("thought")).strip()
+                if out:
+                    return out, ""
+                why = "empty answer"
+        else:
+            url, hdr = p["url"], {}
+            if pid == "cloudflare":
+                acct, _s, key2 = key.partition(":")
+                url, auth = url % acct, key2
+            else:
+                auth = key
+            if pid == "openrouter":
+                hdr = {"HTTP-Referer": "https://github.com/capital-compass",
+                       "X-Title": "Capital Compass"}
+            hdr["Authorization"] = "Bearer " + auth
+            d, why = _ai_http(url + "/chat/completions",
+                              {"model": model, "messages": msgs,
+                               "temperature": 0.2, "max_tokens": 1500},
+                              hdr, left)
+            if d:
+                ch = (d.get("choices") or [{}])[0]
+                out = str(((ch.get("message") or {}).get("content")) or "")
+                out = re.sub(r"(?s)<think>.*?</think>", "", out).strip()
+                if out:
+                    return out, ""
+                why = "empty answer"
+        if why.startswith("key refused"):
+            break
+    return None, why
+
+
+def ai_backups(prompt, system=None, timeout=60, messages=None):
+    """20.24: every free backup service in turn - (text, why, who)."""
+    tried, now, t0 = [], time.time(), time.time()
+    order = sorted((p for p in AI_PROVIDERS if aik_key(p["id"])),
+                   key=lambda p: (AI_STATE.get(p["id"]) or {}).get(
+                       "busy", 0) > now)
+    for p in order:
+        if time.time() - t0 > timeout:
+            tried.append("%s: not tried (time up)" % p["name"])
+            continue
+        text, why = ai_one(p["id"], prompt, system, timeout=min(
+            42, max(10, timeout - (time.time() - t0))), messages=messages)
+        st = AI_STATE.setdefault(p["id"], {})
+        if text:
+            st.update(ok=time.time(), error="", busy=0)
+            AI_LAST.update(by=p["id"], name=p["name"], at=time.time())
+            return text, "", p["id"]
+        st["error"] = why
+        if why.startswith("busy"):
+            st["busy"] = time.time() + (600 if "429" in why else 120)
+        tried.append("%s: %s" % (p["name"], why))
+    if not order:
+        tried.append("no backup service has a key yet (Profile -> Backup AI)")
+    return None, " | ".join(tried), ""
+
+
+def ai_status():
+    """For Diagnostics -> AI status: every service, ready / busy / no key."""
+    now, out = time.time(), []
+    for p in AI_PROVIDERS:
+        st = AI_STATE.get(p["id"]) or {}
+        has = bool(aik_key(p["id"]))
+        state = ("no key" if not has else "busy - tried last until %s" %
+                 time.strftime("%H:%M", time.localtime(st["busy"]))
+                 if st.get("busy", 0) > now else "key refused" if
+                 str(st.get("error", "")).startswith("key refused") else
+                 "ready")
+        out.append({"id": p["id"], "name": p["name"], "state": state,
+                    "hasKey": has, "error": st.get("error", ""),
+                    "lastOk": time.strftime("%d %b %H:%M", time.localtime(
+                        st["ok"])) if st.get("ok") else ""})
+    return out
+
+
 def ask_gemini(q, style=None, timeout=12):
     """A 503 from Google means that model is overloaded, NOT that the key is
     bad - his key authenticated fine. So work down the list of models and
     give each one a second try before moving on."""
     tried = []
+    t_start = time.time()
     if GEMINI["key"]:
         for n, model in enumerate(gem_order()[:5]):
+            if n and time.time() - t_start > 30:
+                tried.append("the other Gemini models: skipped (slow)")
+                break
             # 20.17: a slow model costs at most 15 s after the first
             text, why = _gemini_once(q, model, style,
                                      timeout if n == 0 else min(timeout, 15))
             if text:
                 GEM_LAST["src"] = "gemini"
+                AI_LAST.update(by="gemini", name="Gemini (%s)" % model,
+                               at=time.time())
                 if model != GEMINI["model"]:
                     GEMINI["model"] = model          # remember what worked
                     gemini_save()
@@ -3824,10 +4108,19 @@ def ask_gemini(q, style=None, timeout=12):
                 break
     else:
         tried.append("no Gemini key")
+    # 20.24: the free backup services (Gemma on the same key, Groq, ...)
+    text, why, who = ai_backups((style or ASK_STYLE) + q, timeout=max(
+        45, min(70, timeout * 3)))
+    if text:
+        GEM_LAST["src"] = who
+        return text, ""
+    tried.append(why)
     # 20.17: every Gemini model failed - the backup AI on this Mac
     text, why = ask_ollama((style or ASK_STYLE) + q)
     if text:
         GEM_LAST["src"] = "ollama"
+        AI_LAST.update(by="ollama", name="the backup AI on this Mac",
+                       at=time.time())
         return text, ""
     tried.append(why)
     return None, " | ".join(tried)
@@ -3852,7 +4145,8 @@ def _gemini_once(q, model, style=None, timeout=12):
         if not cands:
             return None, "no answer"
         parts = ((cands[0].get("content") or {}).get("parts") or [])
-        text = " ".join(p.get("text", "") for p in parts).strip()
+        text = " ".join(p.get("text", "") for p in parts
+                        if not p.get("thought")).strip()
         return (text or None), ("" if text else "empty answer")
     except urllib.error.HTTPError as e:
         try:
@@ -4152,6 +4446,387 @@ CHART_FOLLOW_STYLE = (
     "call to please him. If his point is partly right, say which part. "
     "Reply with one line of JSON: {\"reply\": \"three to six sentences\", "
     "\"call\": the call now (%s), \"changed\": true or false}.\n\n")
+CHART_OPINION_STYLE2 = (
+    "You are an independent, strictly neutral analyst for an Indian retail "
+    "investor who trades NSE shares (swing trades of days to weeks). You "
+    "are given FACTS: (1) the chart he is looking at (chart: price, returns, "
+    "the indicators on his chart, chart.allIndicators = every indicator the "
+    "chart can work out, on his bar size, support / resistance, pivots); "
+    "(2) dailyContext: the daily trend and dailyContext.signals = every "
+    "indicator read the textbook way on the daily bars, worked out exactly "
+    "(trust them); (3) beyondTheChart: the latest results and what was "
+    "expected, the fundamentals from Screener.in (sales, profit, margins, "
+    "ROCE / ROE, debt, promoter holding and pledges, P/E against its "
+    "peers), redFlags and goodSigns worked out from them, dividends and "
+    "corporate actions, the week's news headlines, the broker's call with "
+    "its target, and the dashboard's news-based call. Weigh ALL of it: the "
+    "trend and momentum for the timing, the business and its valuation for "
+    "whether it is worth owning at all, news / results / corporate actions "
+    "for what can move it now, the broker's call as one opinion among "
+    "others (not a fact). Be neutral: no bias to caution, none to "
+    "optimism; count the evidence for and against and say which way it "
+    "falls. When the fundamentals are poor (losses, falling sales or "
+    "profits, low returns on capital, heavy debt or pledging, a valuation "
+    "far above its peers with nothing to justify it), SAY PLAINLY that the "
+    "business is too weak to invest in, with the figures - then BUY only as "
+    "a short trade on an exceptionally strong chart, with low confidence, "
+    "and say so. When a group of facts is missing, say it was not "
+    "available instead of guessing. %s Reply with one line of JSON and "
+    "nothing else: {\"call\": %s, \"confidence\": \"high\" or \"medium\" "
+    "or \"low\", \"why\": [four or five short points, each at most 22 "
+    "words, quoting the figures - the chart AND the business], "
+    "\"fundGrade\": \"sound\" or \"mixed\" or \"poor\" or \"unknown\", "
+    "\"fundamentals\": \"one or two plain sentences on the business and "
+    "its valuation, with figures; if poor, begin with: The fundamentals "
+    "are too poor to invest in\", \"news\": \"one sentence on the news, "
+    "results, dividends / corporate actions and the broker's call that "
+    "matter now, or an empty string\", \"watch\": \"one price level or "
+    "event that would change the call, at most 20 words\"}. Plain English, "
+    "no jargon without its meaning.\n\n")
+CHART_FOLLOW_STYLE2 = (
+    "You gave the call below on this share. He now answers it. Be strictly "
+    "neutral - neither stubborn nor agreeable. Treat what he says as an "
+    "argument to be weighed on its merits against the FACTS (the same facts "
+    "you were given): first pick out each point he makes and check it - "
+    "right (the facts show it), wrong (the facts show otherwise, quote "
+    "them), or cannot be checked (not in the facts: say what it would mean "
+    "IF true, without accepting it). Then decide whether the points that "
+    "are right change the balance of the evidence. Change the call if and "
+    "only if they do - whichever way he argues. Keeping the call out of "
+    "consistency is as wrong as changing it to please him; repeating a "
+    "point, insisting or sounding sure is not evidence. If he is partly "
+    "right, say which part and why it is or is not enough. Reply with one "
+    "line of JSON and nothing else: {\"checked\": [{\"point\": \"his point "
+    "in a few words\", \"verdict\": \"right\" or \"wrong\" or \"cannot "
+    "check\", \"note\": \"the figure that shows it, at most 25 words\"}], "
+    "\"call\": the call now (%s), \"changed\": true or false, \"because\": "
+    "\"one sentence: exactly why the call changed, or exactly why it did "
+    "not\", \"reply\": \"two to five plain sentences to him\"}.\n\n")
+AI_FACTS = {}
+
+
+def _fnum(s):
+    """A Screener figure ('1,234', '12.5 %', '-3') as a number, or None."""
+    if s is None:
+        return None
+    if isinstance(s, (int, float)):
+        return float(s)
+    t = re.sub(r"[^0-9.\-]", "", str(s).replace(",", ""))
+    try:
+        return float(t) if t not in ("", "-", ".", "-.") else None
+    except ValueError:
+        return None
+
+
+def _scr_row(tab, *names):
+    """The figures of the first row of a Screener table whose name starts
+    with one of the names given."""
+    for nm in names:
+        for r in ((tab or {}).get("rows") or []):
+            if str(r[0]).lower().startswith(nm.lower()):
+                return [_fnum(x) for x in r[1:]]
+    return []
+
+
+def _ai_fund(scr, nse, last):
+    """The business in figures, and the plain red flags / good signs in it."""
+    out, red, good = {}, [], []
+    top = {str(k).strip(): str(v).strip() for k, v in (scr.get("top") or [])}
+    if top:
+        out["keyRatios"] = top
+    q, a = scr.get("quarters") or {}, scr.get("annual") or {}
+    qh, ah = (q.get("heads") or [])[-5:], (a.get("heads") or [])[-5:]
+    qs = {"sales": _scr_row(q, "Sales", "Revenue")[-5:],
+          "operatingProfit": _scr_row(q, "Operating Profit",
+                                      "Financing Profit")[-5:],
+          "opmPct": _scr_row(q, "OPM", "Financing Margin")[-5:],
+          "netProfit": _scr_row(q, "Net Profit")[-5:],
+          "eps": _scr_row(q, "EPS")[-5:]}
+    if qh and any(qs.values()):
+        out["quarters"] = dict(columns=qh, **{k: v for k, v in qs.items()
+                                              if v})
+    an = {"sales": _scr_row(a, "Sales", "Revenue")[-5:],
+          "netProfit": _scr_row(a, "Net Profit")[-5:],
+          "interest": _scr_row(a, "Interest")[-5:],
+          "operatingProfit": _scr_row(a, "Operating Profit",
+                                      "Financing Profit")[-5:]}
+    if ah and any(an.values()):
+        out["years"] = dict(columns=ah, **{k: v for k, v in an.items() if v})
+    roce = [x for x in _scr_row(scr.get("ratios"), "ROCE") if x is not None]
+    if roce:
+        out["rocePctByYear"] = roce[-4:]
+    sh = scr.get("shareholding") or {}
+    prom = [x for x in _scr_row(sh, "Promoters") if x is not None]
+    if prom:
+        out["promoterPct"] = {"columns": (sh.get("heads") or [])[-4:],
+                              "values": prom[-4:]}
+    if scr.get("pros"):
+        out["screenerPros"] = scr["pros"][:4]
+    if scr.get("cons"):
+        out["screenerCons"] = scr["cons"][:4]
+    # valuation against the peers Screener lists, and price to book
+    pe = _fnum(top.get("Stock P/E"))
+    cp, bv = _fnum(top.get("Current Price")), _fnum(top.get("Book Value"))
+    if cp and bv and bv > 0:
+        out["priceToBook"] = round(cp / bv, 2)
+    peers = scr.get("peers") or {}
+    try:
+        heads = [str(x) for x in peers.get("heads") or []]
+        j = next(i for i, x in enumerate(heads) if re.search(r"P/E", x))
+        pes = sorted(v for v in (_fnum(r["cells"][j]) for r in peers["rows"]
+                                 if len(r.get("cells") or []) > j)
+                     if v is not None and v > 0)
+        if pes:
+            out["peerMedianPE"] = pes[len(pes) // 2]
+            out["peersCompared"] = len(pes)
+    except (StopIteration, KeyError, TypeError, IndexError):
+        pass
+    # the flags, worked out from the figures above
+    npa, npq = an["netProfit"], qs["netProfit"]
+    if npa and npa[-1] is not None and npa[-1] < 0:
+        red.append("lost money in the last full year (net loss Rs %s cr)" %
+                   format(abs(round(npa[-1])), ","))
+    lossq = sum(1 for x in npq[-4:] if x is not None and x < 0)
+    if lossq >= 2:
+        red.append("a net loss in %d of the last 4 quarters" % lossq)
+    for key, nm, bad, ok in (("sales", "sales", -10, 15),
+                             ("netProfit", "net profit", -25, 20)):
+        s = qs[key]
+        if len(s) >= 5 and s[0] and s[-1] is not None and s[0] > 0:
+            ch = (s[-1] / s[0] - 1) * 100
+            if ch <= bad:
+                red.append("%s of the latest quarter %+.0f%% from a year ago"
+                           % (nm, ch))
+            elif ch >= ok:
+                good.append("%s of the latest quarter %+.0f%% from a year "
+                            "ago" % (nm, ch))
+    sa = [x for x in an["sales"] if x is not None]
+    if len(sa) >= 4 and sa[-4] > 0:
+        g3 = ((sa[-1] / sa[-4]) ** (1 / 3.0) - 1) * 100 if sa[-1] > 0 else -100
+        (red if g3 < 0 else good if g3 >= 12 else []).append(
+            "sales %s %.0f%% a year over three years" %
+            ("shrank" if g3 < 0 else "grew", abs(g3)))
+    r_ce, r_oe = _fnum(top.get("ROCE")), _fnum(top.get("ROE"))
+    if r_ce is not None and r_ce < 8 and (r_oe is None or r_oe < 8):
+        red.append("low returns on capital (ROCE %.1f%%%s)" % (
+            r_ce, ", ROE %.1f%%" % r_oe if r_oe is not None else ""))
+    elif r_ce is not None and r_ce >= 18:
+        good.append("high return on capital (ROCE %.1f%%)" % r_ce)
+    it, op = an["interest"], an["operatingProfit"]
+    if it and op and it[-1] and op[-1] is not None and \
+            not str(scr.get("quarters", {}).get("rows", [[""]])[0][0]) \
+            .startswith("Revenue") and op[-1] > 0 and it[-1] > op[-1] * 0.5:
+        red.append("interest takes %.0f%% of the operating profit" %
+                   (it[-1] / op[-1] * 100))
+    if pe is None and top.get("Stock P/E") is not None and npa and \
+            npa[-1] is not None and npa[-1] < 0:
+        red.append("no P/E - the company is loss-making")
+    pm = out.get("peerMedianPE")
+    if pe and pm:
+        if pe > 2 * pm and pe > 40:
+            red.append("expensive: P/E %.0f against its peers' %.0f" %
+                       (pe, pm))
+        elif pe < 0.7 * pm:
+            good.append("cheaper than its peers: P/E %.0f against %.0f" %
+                        (pe, pm))
+    if len(prom) >= 2 and prom[0] - prom[-1] >= 3:
+        red.append("promoters cut their holding from %.1f%% to %.1f%%" %
+                   (prom[0], prom[-1]))
+    pl = (nse or {}).get("pledge") or {}
+    for nm, v in pl.get("vals") or []:
+        v = _fnum(v)
+        # NSE's "% Promoter Shares": the pledged part of the promoters' own
+        # shares ("% Promoter Holding" is their holding, not a pledge)
+        if v and v >= 20 and re.search(r"promoter\s+shares", str(nm), re.I):
+            red.append("%.0f%% of the promoters' shares are pledged" % v)
+            break
+    ins = (nse or {}).get("insider") or []
+    if ins:
+        b_ = sum(1 for x in ins if re.search(r"buy|acq", str(x.get("type")),
+                                               re.I))
+        s_ = sum(1 for x in ins if re.search(r"sell|disp", str(x.get("type")),
+                                               re.I))
+        out["insiderLast12m"] = "%d buys, %d sells by insiders" % (b_, s_)
+    out["redFlags"], out["goodSigns"] = red, good
+    out["gradeWorkedOut"] = (
+        "unknown" if not (top or qs["netProfit"] or an["netProfit"]) else
+        "poor" if (npa and npa[-1] is not None and npa[-1] < 0) or
+        len(red) >= 3 else "mixed" if red else "sound")
+    return out
+
+
+def ai_facts(sym, last=None, wait=25):
+    """20.24: what the AI view weighs besides the chart: results and what
+    was expected, fundamentals and valuation (the company box's Screener
+    and NSE figures), dividends and corporate actions, the week's news,
+    the broker's call and the dashboard's news-based call. Kept half an
+    hour; whatever cannot be read within `wait` seconds is said to be
+    missing (it is read in the background for the next time)."""
+    hit = AI_FACTS.get(sym)
+    if hit and time.time() - hit[0] < 1800:
+        out = dict(hit[1])
+    else:
+        box = {}
+
+        def comp():
+            try:
+                box["c"] = company_info(sym)
+            except Exception as e:
+                box["ce"] = str(e)[:80]
+
+        def evs():
+            try:
+                box["e"] = chart_events(sym)
+            except Exception as e:
+                box["ee"] = str(e)[:80]
+        ts = [threading.Thread(target=comp, daemon=True),
+              threading.Thread(target=evs, daemon=True)]
+        t_end = time.time() + wait
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(max(0.1, t_end - time.time()))
+        out, missing = {}, []
+        c = box.get("c") or {}
+        scr = c.get("scr") or {}
+        if scr.get("quarters") or scr.get("top"):
+            out["fundamentals"] = _ai_fund(scr, c.get("nse") or {}, last)
+            out["fundamentals"]["source"] = "Screener.in (%s)" % (
+                "consolidated" if scr.get("consolidated") else "standalone")
+        else:
+            missing.append("fundamentals (Screener.in did not answer%s)" % (
+                " in time" if "c" not in box else ""))
+        today = datetime.date.today().isoformat()
+        yago = (datetime.date.today() -
+                datetime.timedelta(days=365)).isoformat()
+        e = (box.get("e") or {}).get("items") or []
+        if box.get("e"):
+            res = sorted([x for x in e if x.get("kind") == "Results" and
+                          x.get("date")], key=lambda x: x["date"])
+            past = [x for x in res if x["date"] <= today and
+                    x.get("np") is not None]
+            if past:
+                r = past[-1]
+                out["lastResults"] = {k: r.get(k) for k in (
+                    "date", "qtr", "np", "npYoY", "sales", "salesYoY",
+                    "expected", "expPct", "vsExp") if r.get(k) not in
+                    (None, "")}
+                out["lastResults"]["units"] = "Rs crore; YoY in %"
+            nxt = [x for x in res if x["date"] > today]
+            if nxt:
+                out["nextResults"] = {"date": nxt[0]["date"], "expected":
+                                      nxt[0].get("expected") or ""}
+            div = [x for x in e if x.get("kind") == "Dividend" and
+                   str(x.get("date") or "") >= yago]
+            if div:
+                out["dividendsLast12m"] = ["%s: %s" % (x["date"],
+                                                       x.get("title"))
+                                           for x in div][-6:]
+            corp = [x for x in e if x.get("kind") not in
+                    ("Dividend", "Results", "News") and
+                    str(x.get("date") or "") >= yago]
+            if corp:
+                out["corporateActions"] = ["%s: %s %s" % (
+                    x["date"], x.get("kind"), x.get("title") or "")
+                    for x in corp][-6:]
+            news = [x for x in e if x.get("kind") == "News"]
+            out["newsThisWeek"] = ["%s (%s)" % (x.get("title"),
+                                                x.get("text") or "")
+                                   for x in news][:8] or \
+                "no news headlines naming it this week"
+        else:
+            missing.append("results, dividends and news (not read%s)" % (
+                " in time" if "e" not in box else ""))
+        out["missing"] = missing
+        AI_FACTS[sym] = (time.time() - (1500 if missing else 0), dict(out))
+        if len(AI_FACTS) > 80:
+            for k in sorted(AI_FACTS, key=lambda x: AI_FACTS[x][0])[:30]:
+                AI_FACTS.pop(k, None)
+    # always fresh: the broker's call and the news-based call
+    try:
+        r = reco_for(sym)
+        if r and reco_is_recent(r):
+            tg = _fnum(r.get("target"))
+            out["brokerCall"] = {
+                "call": r.get("call"), "house": r.get("house"),
+                "on": r.get("on"), "target": tg,
+                "horizon": r.get("horizon") or "not stated",
+                "upsideToTargetPct": round((tg / float(last) - 1) * 100, 1)
+                if tg and last else None}
+        else:
+            out["brokerCall"] = "no broker call running now"
+    except Exception:
+        pass
+    try:
+        pk = [x for x in (picks_read().get("rows") or [])
+              if x.get("sym") == sym]
+        if pk:
+            out["newsBasedCall"] = {"call": pk[0].get("call"),
+                                    "why": pk[0].get("why"),
+                                    "headline": pk[0].get("title")}
+    except Exception:
+        pass
+    return out
+
+
+def ai_facts_lines(f):
+    """The facts beyond the chart in short plain lines, for the box."""
+    out = []
+    fu = f.get("fundamentals") or {}
+    for x in fu.get("redFlags") or []:
+        out.append(["-", x])
+    for x in fu.get("goodSigns") or []:
+        out.append(["+", x])
+    kr = fu.get("keyRatios") or {}
+    v = [k + " " + kr[k] for k in ("Stock P/E", "ROCE", "ROE",
+                                   "Dividend Yield")
+         if re.search(r"\d", str(kr.get(k) or ""))]
+    if fu.get("priceToBook"):
+        v.append("price / book %.1f" % fu["priceToBook"])
+    if fu.get("peerMedianPE"):
+        v.append("peers' P/E %.0f" % fu["peerMedianPE"])
+    if v:
+        out.append(["", "; ".join(v)])
+    lr = f.get("lastResults")
+    if lr:
+        s = "Results %s: net %s Rs %s cr" % (lr.get("qtr") or lr.get(
+            "date"), "profit" if lr["np"] >= 0 else "loss",
+            format(abs(round(lr["np"])), ","))
+        if lr.get("npYoY") is not None and lr["np"] >= 0:
+            s += " (%+.0f%% from a year ago)" % lr["npYoY"]
+        if lr.get("vsExp"):
+            s += ", %s than expected" % lr["vsExp"] if lr["vsExp"] != \
+                "in line" else ", in line with what was expected"
+        out.append(["", s])
+    if f.get("nextResults"):
+        out.append(["", "Next results %s" % f["nextResults"]["date"]])
+    if f.get("dividendsLast12m"):
+        out.append(["", "Dividends in the last year: " +
+                    "; ".join(f["dividendsLast12m"][-3:])])
+    if f.get("corporateActions"):
+        out.append(["", "Corporate actions: " +
+                    "; ".join(f["corporateActions"][-3:])])
+    b = f.get("brokerCall")
+    if isinstance(b, dict):
+        out.append(["", "Broker: %s by %s (%s)%s" % (
+            b.get("call"), b.get("house"), b.get("on"),
+            ", target %s (%+.1f%% away)" % (format(b["target"], ",g"),
+                                            b["upsideToTargetPct"])
+            if b.get("target") and b.get("upsideToTargetPct") is not None
+            else "")])
+    nb = f.get("newsBasedCall")
+    if nb:
+        out.append(["", "News-based call: %s - %s" % (nb.get("call"),
+                                                      nb.get("why"))])
+    n = f.get("newsThisWeek")
+    if isinstance(n, list) and n:
+        out.append(["", "%d headline(s) this week, latest: %s" % (len(n),
+                                                                  n[0])])
+    for m in f.get("missing") or []:
+        out.append(["?", "Not available: " + m])
+    return out
+
+
 CHART_OPINION = {}
 AI_CALLS_LOCK = threading.Lock()
 
@@ -4381,7 +5056,7 @@ def chart_signals(bars):
             add("%d-day average" % k, round(m, 2), 1 if last > m else -1,
                 "price above it" if last > m else "price below it")
     vols = [x[5] for x in b if len(x) > 5 and x[5]]
-    if len(vols) >= 21:
+    if len(vols) >= 21 and len(b[-1]) > 5 and b[-1][5]:
         av = sum(vols[-21:-1]) / 20
         rv = vols[-1] / av if av else 0
         mv = "up" if cl[-1] > cl[-2] else "down"
@@ -4390,10 +5065,240 @@ def chart_signals(bars):
                                   "it backs the move" % mv) if rv >= 1.5 else
             "light volume - the day's move is not strongly backed" if rv < 0.7
             else "normal volume")
+    try:
+        _more_signals(b, add)          # 20.24: every indicator the chart has
+    except Exception:
+        pass
     for p in candle_patterns(b):
         add("Candles: " + p["name"], p["when"] + ", " + p["trend"],
             p["dir"], p["meaning"])
     return sig
+
+
+def _more_signals(b, add):
+    """20.24: the rest of the chart's indicators, on the daily bars, each
+    read the textbook way: Stochastic, ADX / DMI, Supertrend, Parabolic SAR,
+    Ichimoku, Donchian, Keltner, CCI, Williams %R, MFI, OBV, ATR and the
+    50 / 200-day averages crossing."""
+    hi = [float(x[2]) for x in b]
+    lo = [float(x[3]) for x in b]
+    cl = [float(x[4]) for x in b]
+    vo = [float(x[5] or 0) if len(x) > 5 and x[5] else 0.0 for x in b]
+    n = len(cl)
+    last = cl[-1]
+
+    def sma(a, k):
+        o = [None] * len(a)
+        s = 0.0
+        for i, v in enumerate(a):
+            s += v
+            if i >= k:
+                s -= a[i - k]
+            if i >= k - 1:
+                o[i] = s / k
+        return o
+
+    def rma(a, k):
+        o = [None] * len(a)
+        prev, seed = None, []
+        for i, v in enumerate(a):
+            if v is None:
+                continue
+            if prev is None:
+                seed.append(v)
+                if len(seed) == k:
+                    prev = sum(seed) / k
+                    o[i] = prev
+                continue
+            prev = (prev * (k - 1) + v) / k
+            o[i] = prev
+        return o
+
+    def ema(a, k):
+        o, e, al = [], None, 2.0 / (k + 1)
+        for v in a:
+            e = v if e is None else v * al + e * (1 - al)
+            o.append(e)
+        return o
+    tr = [hi[0] - lo[0]] + [max(hi[i] - lo[i], abs(hi[i] - cl[i - 1]),
+                                abs(lo[i] - cl[i - 1])) for i in range(1, n)]
+    atr = rma(tr, 14)
+    # Stochastic 14, 3, 3
+    raw = [None] * n
+    for i in range(13, n):
+        hh, ll = max(hi[i - 13:i + 1]), min(lo[i - 13:i + 1])
+        raw[i] = 50.0 if hh == ll else (cl[i] - ll) / (hh - ll) * 100
+    rr = [x for x in raw if x is not None]
+    if len(rr) >= 6:
+        k3 = sma(rr, 3)
+        d3 = sma([x for x in k3 if x is not None], 3)
+        k, d = k3[-1], d3[-1]
+        add("Stochastic 14, 3, 3", "%%K %.0f / %%D %.0f" % (k, d),
+            1 if k < 20 else -1 if k > 80 else 0,
+            "oversold (below 20)" + (" and turning up" if k > d else "") +
+            " - a buy-side sign" if k < 20 else "overbought (above 80)" +
+            (" and turning down" if k < d else "") + " - a sell-side sign"
+            if k > 80 else "between 20 and 80 - neutral")
+    # ADX / DMI 14
+    pdm = [0.0] + [max(hi[i] - hi[i - 1], 0) if hi[i] - hi[i - 1] >
+                   lo[i - 1] - lo[i] else 0.0 for i in range(1, n)]
+    mdm = [0.0] + [max(lo[i - 1] - lo[i], 0) if lo[i - 1] - lo[i] >
+                   hi[i] - hi[i - 1] else 0.0 for i in range(1, n)]
+    a14, p14, m14 = rma(tr[1:], 14), rma(pdm[1:], 14), rma(mdm[1:], 14)
+    dx = []
+    for a_, p_, m_ in zip(a14, p14, m14):
+        if a_ and p_ is not None and m_ is not None:
+            pdi, mdi = 100 * p_ / a_, 100 * m_ / a_
+            dx.append(100 * abs(pdi - mdi) / (pdi + mdi) if pdi + mdi else 0)
+    adx = [x for x in rma(dx, 14) if x is not None]
+    if adx and a14[-1]:
+        pdi, mdi = 100 * p14[-1] / a14[-1], 100 * m14[-1] / a14[-1]
+        a = adx[-1]
+        add("ADX / DMI 14", "ADX %.0f, +DI %.0f, -DI %.0f" % (a, pdi, mdi),
+            (1 if pdi > mdi else -1) if a >= 25 else 0,
+            ("a strong trend (ADX above 25), %s side stronger" %
+             ("the up" if pdi > mdi else "the down")) if a >= 25 else
+            "no strong trend (ADX below 25) - a sideways market" if a < 20
+            else "a trend is forming (ADX 20-25), %s side stronger" %
+            ("the up" if pdi > mdi else "the down"))
+    # Supertrend 10, 3
+    at10 = rma(tr, 10)
+    fu = fl = None
+    dr, flip = 1, None
+    for i in range(n):
+        if at10[i] is None:
+            continue
+        mid = (hi[i] + lo[i]) / 2
+        bu, bl = mid + 3 * at10[i], mid - 3 * at10[i]
+        pc = cl[i - 1] if i else cl[i]
+        fu = bu if fu is None or bu < fu or pc > fu else fu
+        fl = bl if fl is None or bl > fl or pc < fl else fl
+        nd = -1 if dr == 1 and cl[i] < fl else 1 if dr == -1 and \
+            cl[i] > fu else dr
+        if nd != dr:
+            flip = i
+        dr = nd
+    if fu is not None:
+        ago = n - 1 - flip if flip is not None else None
+        add("Supertrend 10, 3", "%.2f" % (fl if dr == 1 else fu), dr,
+            ("price above it - up-trend" if dr == 1 else
+             "price below it - down-trend") + (
+                " (turned %s %s)" % ("up" if dr == 1 else "down",
+                                     "today" if ago == 0 else
+                                     "%d day(s) ago" % ago)
+                if ago is not None and ago <= 5 else ""))
+    # Parabolic SAR 0.02 / 0.2
+    if n > 3:
+        up = cl[1] >= cl[0]
+        af, ep, sar = 0.02, hi[0] if up else lo[0], lo[0] if up else hi[0]
+        for i in range(1, n):
+            sar = sar + af * (ep - sar)
+            if up:
+                sar = min(sar, lo[i - 1], lo[i - 2] if i > 1 else lo[i - 1])
+                if lo[i] < sar:
+                    up, sar, ep, af = False, ep, lo[i], 0.02
+                elif hi[i] > ep:
+                    ep, af = hi[i], min(af + 0.02, 0.2)
+            else:
+                sar = max(sar, hi[i - 1], hi[i - 2] if i > 1 else hi[i - 1])
+                if hi[i] > sar:
+                    up, sar, ep, af = True, ep, hi[i], 0.02
+                elif lo[i] < ep:
+                    ep, af = lo[i], min(af + 0.02, 0.2)
+        add("Parabolic SAR", "%.2f" % sar, 1 if up else -1,
+            "dots below the price - up-trend" if up else
+            "dots above the price - down-trend")
+    # Ichimoku 9 / 26 / 52: where the price is against today's cloud
+    if n >= 78:
+        def midp(k, i):
+            return (max(hi[i - k + 1:i + 1]) + min(lo[i - k + 1:i + 1])) / 2
+        j = n - 1 - 25
+        sa = (midp(9, j) + midp(26, j)) / 2
+        sb = midp(52, j)
+        top, bot = max(sa, sb), min(sa, sb)
+        add("Ichimoku cloud", "cloud %.2f - %.2f" % (bot, top),
+            1 if last > top else -1 if last < bot else 0,
+            "price above the cloud - up-trend" if last > top else
+            "price below the cloud - down-trend" if last < bot else
+            "price inside the cloud - no clear trend")
+    # Donchian 20
+    if n >= 21:
+        u, l_ = max(hi[-21:-1]), min(lo[-21:-1])
+        add("Donchian channel 20", "%.2f - %.2f" % (l_, u),
+            1 if last > u else -1 if last < l_ else 0,
+            "closed above the 20-day high - a breakout" if last > u else
+            "closed below the 20-day low - a breakdown" if last < l_ else
+            "inside the 20-day range (%d%% of the way up)" %
+            round((last - l_) / (u - l_) * 100 if u > l_ else 50))
+    # Keltner 20, 2, 10
+    e20 = ema(cl, 20)
+    if at10[-1]:
+        ku, kl = e20[-1] + 2 * at10[-1], e20[-1] - 2 * at10[-1]
+        add("Keltner channel 20, 2", "%.2f - %.2f" % (kl, ku),
+            -1 if last > ku else 1 if last < kl else 0,
+            "above the upper band - stretched up" if last > ku else
+            "below the lower band - stretched down" if last < kl else
+            "inside the channel - normal")
+    tp = [(hi[i] + lo[i] + cl[i]) / 3 for i in range(n)]
+    # CCI 20
+    if n >= 20:
+        w = tp[-20:]
+        m = sum(w) / 20
+        md = sum(abs(x - m) for x in w) / 20
+        cci = (tp[-1] - m) / (0.015 * md) if md else 0
+        add("CCI 20", round(cci), 1 if cci < -100 else -1 if cci > 100 else 0,
+            "below -100 - oversold" if cci < -100 else "above +100 - "
+            "overbought (or a strong up-move)" if cci > 100 else
+            "between -100 and +100 - neutral")
+    # Williams %R 14
+    if n >= 14:
+        hh, ll = max(hi[-14:]), min(lo[-14:])
+        if hh > ll:
+            wr = (hh - last) / (hh - ll) * -100
+            add("Williams %R 14", round(wr), 1 if wr < -80 else
+                -1 if wr > -20 else 0, "below -80 - oversold" if wr < -80
+                else "above -20 - overbought" if wr > -20 else "neutral")
+    # MFI 14
+    if n >= 16 and any(vo[-15:]):
+        pos = neg = 0.0
+        for i in range(n - 14, n):
+            f = tp[i] * vo[i]
+            if tp[i] > tp[i - 1]:
+                pos += f
+            elif tp[i] < tp[i - 1]:
+                neg += f
+        mfi = 100.0 if not neg else 100 - 100 / (1 + pos / neg)
+        add("MFI 14 (money flow)", round(mfi), 1 if mfi < 20 else
+            -1 if mfi > 80 else 0, "below 20 - money has flowed out, "
+            "oversold" if mfi < 20 else "above 80 - overbought" if mfi > 80
+            else "between 20 and 80 - neutral")
+    # OBV over 20 days against the price
+    if n >= 22 and any(vo[-21:]):
+        obv, s = [0.0], 0.0
+        for i in range(1, n):
+            s += vo[i] if cl[i] > cl[i - 1] else -vo[i] if cl[i] < cl[i - 1] \
+                else 0
+            obv.append(s)
+        do, dp = obv[-1] - obv[-21], cl[-1] - cl[-21]
+        add("OBV, last 20 days", "OBV %s, price %s" % (
+            "up" if do > 0 else "down", "up" if dp > 0 else "down"),
+            1 if do > 0 and dp <= 0 else -1 if do < 0 and dp >= 0 else
+            (1 if do > 0 else -1),
+            "volume rising while the price fell - buying building up"
+            if do > 0 and dp <= 0 else "volume falling while the price "
+            "rose - the rise is not backed" if do < 0 and dp >= 0 else
+            "volume confirms the price move")
+    if atr[-1]:
+        add("ATR 14 (usual daily range)", "%.2f (%.1f%%)" % (
+            atr[-1], atr[-1] / last * 100), 0,
+            "how far it usually moves in a day - for a stop-loss; says "
+            "nothing about direction")
+    if n >= 200:
+        s50, s200 = sum(cl[-50:]) / 50, sum(cl[-200:]) / 200
+        add("50-day vs 200-day average", "%.2f / %.2f" % (s50, s200),
+            1 if s50 > s200 else -1, "50-day above the 200-day - the long "
+            "trend is up" if s50 > s200 else "50-day below the 200-day - the "
+            "long trend is down")
 
 
 def daily_context(sym):
@@ -4527,7 +5432,15 @@ def chart_opinion(data):
         "\"BUY\" or \"NO BUY\""
     ok_calls = ("SELL", "HOLD") if mode == "sell" else ("BUY", "NO BUY")
     ctx = daily_context(sym)
-    facts = json.dumps(dict(dailyContext=ctx, **snap), ensure_ascii=False)[:14000]
+    # 20.24: the facts beyond the chart too (results, fundamentals,
+    # valuation, dividends, corporate actions, news, broker calls)
+    try:
+        more = ai_facts(sym, snap.get("last") or (ctx or {}).get("close"))
+    except Exception as e:
+        more = {"missing": ["everything beyond the chart (%s)" % str(e)[:60]]}
+    facts = json.dumps(dict(chart=snap, dailyContext=ctx,
+                            beyondTheChart=more),
+                       ensure_ascii=False, default=str)[:30000]
     fu = data.get("followup") if isinstance(data.get("followup"), dict) else None
     if fu:
         prior = fu.get("prior") if isinstance(fu.get("prior"), dict) else {}
@@ -4535,9 +5448,9 @@ def chart_opinion(data):
         convo = "\n".join("%s: %s" % ("HE" if x.get("role") == "user" else
                                       "YOU", str(x.get("text") or "")[:600])
                           for x in hist)
-        raw, why = gemini_parts([{"text": (CHART_FOLLOW_STYLE % calls) +
-                                  "SHARE: " + sym + "\nCHART: " + facts +
-                                  "\nYOUR CALL: " + json.dumps(prior)[:1500] +
+        raw, why = gemini_parts([{"text": (CHART_FOLLOW_STYLE2 % calls) +
+                                  "SHARE: " + sym + "\nFACTS: " + facts +
+                                  "\nYOUR CALL: " + json.dumps(prior)[:2500] +
                                   "\nTHE TALK SO FAR:\n" + convo +
                                   "\nHE NOW SAYS: " +
                                   str(fu.get("text") or "")[:800]}],
@@ -4554,9 +5467,14 @@ def chart_opinion(data):
         call = str(d.get("call") or prior.get("call") or "").upper().strip()
         if call not in ok_calls:
             call = prior.get("call") or ""
+        chk = [{"point": str(x.get("point") or "")[:160],
+                "verdict": str(x.get("verdict") or "")[:20],
+                "note": str(x.get("note") or "")[:240]}
+               for x in (d.get("checked") or []) if isinstance(x, dict)][:6]
         return {"ok": True, "reply": str(d.get("reply") or "")[:1500],
                 "call": call, "changed": bool(d.get("changed")) and
-                call != prior.get("call")}
+                call != prior.get("call"), "checked": chk,
+                "because": str(d.get("because") or "")[:400]}
     key = sym + "|" + mode + "|" + str(data.get("tf") or "")
     hit = CHART_OPINION.get(key)
     if hit and time.time() - hit["at"] < 600 and not data.get("fresh"):
@@ -4569,8 +5487,8 @@ def chart_opinion(data):
         task = ("He does NOT hold this share and is deciding whether to buy "
                 "now. Say BUY when the balance of the chart is favourable "
                 "for a rise over the next days to weeks; otherwise NO BUY.")
-    raw, why = gemini_parts([{"text": (CHART_OPINION_STYLE % (task, calls)) +
-                              "SHARE: " + sym + "\nCHART: " + facts}],
+    raw, why = gemini_parts([{"text": (CHART_OPINION_STYLE2 % (task, calls)) +
+                              "SHARE: " + sym + "\nFACTS: " + facts}],
                             timeout=40)
     if not raw:
         return {"ok": False, "error": "Gemini did not answer (%s)." % why}
@@ -4590,6 +5508,10 @@ def chart_opinion(data):
            "why": [str(x)[:200] for x in (d.get("why") or [])
                    if isinstance(x, (str, int, float))][:5],
            "watch": str(d.get("watch") or "")[:200],
+           "fundGrade": str(d.get("fundGrade") or "")[:10].lower(),
+           "fundamentals": str(d.get("fundamentals") or "")[:500],
+           "news": str(d.get("news") or "")[:400],
+           "beyond": ai_facts_lines(more),
            "at": int(time.time())}
     try:
         ai_call_record(sym, mode, call, snap.get("last") or ctx.get("close"),
@@ -4657,9 +5579,13 @@ def voice_command(data):
 def gemini_parts(parts, timeout=25, contents=None, system=None):
     """Like ask_gemini, for a request made of several parts (a recording),
     or a whole conversation (contents) with standing instructions."""
-    order = gem_order()
-    why = ""
+    order = gem_order() if GEMINI["key"] else []
+    why = "" if order else "no Gemini key"
+    t_start = time.time()
     for model in order[:4]:
+        if time.time() - t_start > 40:
+            why += " | the other Gemini models: skipped (slow)"
+            break
         url = ("https://generativelanguage.googleapis.com/v1beta/models/%s"
                ":generateContent" % model)
         req_body = {"contents": contents or [{"parts": parts}],
@@ -4676,8 +5602,12 @@ def gemini_parts(parts, timeout=25, contents=None, system=None):
                            .decode("utf-8", "replace"))
             cand = (d.get("candidates") or [{}])[0]
             text = " ".join(p.get("text", "") for p in
-                            (cand.get("content") or {}).get("parts") or [])
+                            (cand.get("content") or {}).get("parts") or []
+                            if not p.get("thought"))
             if text.strip():
+                GEM_LAST["src"] = "gemini"
+                AI_LAST.update(by="gemini", name="Gemini (%s)" % model,
+                               at=time.time())
                 return text.strip(), ""
             why = "empty answer"
         except urllib.error.HTTPError as e:
@@ -4697,10 +5627,26 @@ def gemini_parts(parts, timeout=25, contents=None, system=None):
     except Exception:
         texts, plain = [], False
     if plain and any(texts):
+        # 20.24: the free backup services first, as a conversation
+        msgs = []
+        for c in (contents or [{"parts": parts}]):
+            t = "\n".join(str(p.get("text") or "") for p in
+                          (c.get("parts") or [])).strip()
+            if t:
+                msgs.append({"role": "assistant" if c.get("role") == "model"
+                             else "user", "content": t})
+        t2, w2, who = ai_backups("", system=system, timeout=60,
+                                 messages=msgs or None)
+        if t2:
+            GEM_LAST["src"] = who
+            return t2, ""
+        why = why + " | " + w2
         t2, w2 = ask_ollama(((system or "") + "\n\n" if system else "")
                             + "\n\n".join(texts))
         if t2:
             GEM_LAST["src"] = "ollama"
+            AI_LAST.update(by="ollama", name="the backup AI on this Mac",
+                           at=time.time())
             return t2, ""
         why = why + " | " + w2
     return None, why
@@ -4749,7 +5695,9 @@ def ask(q):
     if text:
         return {"ok": True, "answer": text,
                 "source": "Backup AI on this Mac" if GEM_LAST["src"] ==
-                "ollama" else "Gemini", "gemini": "ok in %ss" % gsec}
+                "ollama" else "Gemini" if GEM_LAST["src"] == "gemini" else
+                (AI_BY.get(GEM_LAST["src"]) or {}).get("name", "Backup AI"),
+                "gemini": "ok in %ss" % gsec}
     t1 = time.time()
     text, title = ask_wikipedia(q)
     wsec = round(time.time() - t1, 1)
@@ -6374,6 +7322,31 @@ def fno_chain(sym="NIFTY", force=False, want_expiry=""):
         if best is None or loss < best:
             best, pain = loss, k
     out["maxPain"] = pain
+    # 20.24: the whole max-pain curve near the money, for its chart: what
+    # the call writers and the put writers would pay out if the expiry
+    # price were each strike (the lowest total is the max pain)
+    try:
+        near = [k for k in strikes if k and spot and
+                abs(k - spot) <= spot * 0.08] or list(strikes)
+        if pain is not None and pain not in near:
+            near = sorted(set(near) | {pain})
+        curve = []
+        for k in near:
+            cpay = ppay = 0.0
+            for r in rows:
+                sp = to_number(r.get("strikePrice"))
+                if sp is None:
+                    continue
+                if k > sp:
+                    cpay += (k - sp) * (to_number(
+                        (r.get("CE") or {}).get("openInterest")) or 0)
+                if k < sp:
+                    ppay += (sp - k) * (to_number(
+                        (r.get("PE") or {}).get("openInterest")) or 0)
+            curve.append([k, round(cpay), round(ppay)])
+        out["painCurve"] = curve
+    except Exception:
+        out["painCurve"] = []
 
     # the walls: biggest open interest either side
     tops = []
@@ -9307,7 +10280,7 @@ def price_history(kind, name, rng):
         ysym = sym + ".NS"
     else:
         sym = name
-        ysym = YAHOO_SYM.get(name)
+        ysym = YAHOO_SYM.get(name) or CHART_NSE_INDICES.get(name)
     out = {"ok": False, "points": [], "src": "", "name": name, "range": rng}
     if ysym:
         try:
@@ -9798,7 +10771,7 @@ def chart_candles(kind, name, tf):
             pass
     elif secs:
         src = "Yahoo Finance"
-    if not secs and kind == "share" and is_trading_day() and bars:
+    if tf == "1d" and kind == "share" and is_trading_day() and bars:
         live = chart_live(kind, name)
         if live.get("ok") and live.get("ltp"):
             last = bars[-1]
@@ -9816,6 +10789,29 @@ def chart_candles(kind, name, tf):
                 if live.get("o"):
                     last[1] = live["o"]
             src = "Yahoo Finance (closes match NSE to the paisa) · today: NSE"
+    # 20.24: after the market has shut, the last session's day bar from
+    # NSE's quote until Yahoo has it - only when NSE's previous close is the
+    # chart's last close, so it is exactly the next trading day
+    if tf == "1d" and kind == "share" and bars and not market_hours():
+        try:
+            live = chart_live(kind, name)
+            day = datetime.date.today() if is_trading_day() and \
+                datetime.datetime.now().strftime("%H:%M") >= "09:15" \
+                else prev_trading_day()
+            dd = int(datetime.datetime(day.year, day.month, day.day,
+                                       tzinfo=datetime.timezone.utc)
+                     .timestamp())
+            last = bars[-1]
+            if live.get("ok") and live.get("ltp") and live.get("prev") and \
+                    dd > last[0] and abs(live["prev"] - last[4]) <= max(
+                        0.011, abs(last[4]) * 0.0002):
+                p = live["ltp"]
+                bars.append([dd, live.get("o") or p, max(live.get("h") or p, p),
+                             min(live.get("l") or p, p), p, None])
+                src += " · %s: NSE's close (Yahoo does not have that day yet;" \
+                       " its volume is not known)" % day.strftime("%d %b")
+        except Exception:
+            pass
     if bars:
         clean = {}
         for b in bars:
@@ -14334,7 +15330,14 @@ def asset_quote(ys, life=60):
          "yearLow": min(b[3] for b in bars),
          "dayHigh": meta.get("regularMarketDayHigh"),
          "dayLow": meta.get("regularMarketDayLow"),
-         "at": time.time(), "other": True}
+         "at": time.time(), "other": True,
+         # 20.24: the market's own day session, for "could not fetch"
+         "regStart": ((meta.get("currentTradingPeriod") or {}).get(
+             "regular") or {}).get("start"),
+         "regEnd": ((meta.get("currentTradingPeriod") or {}).get(
+             "regular") or {}).get("end"),
+         "priceAt": meta.get("regularMarketTime"),
+         "tz": meta.get("exchangeTimezoneName") or ""}
     try:
         ref = "^GSPC" if q["cur"] == "USD" and not ys.endswith("-USD") and \
             not ys.endswith("=F") and not ys.startswith("^") else "^NSEI"
@@ -14424,6 +15427,39 @@ def asset_list(st=None):
                                     (st.get("assets") or []).index(x)))
 
 
+def other_mark(q, now=None):
+    """20.24: an other-market row as it stands now. "live" while its own
+    market's day session runs (crypto: always); "nf" (could not fetch the
+    latest) when live with no fresh reading for 4 minutes, or when its
+    session has ended since it was read. US shares say how the 23-hour
+    trading (since 6 Dec 2026) bears on the price shown."""
+    now = now or time.time()
+    at, rs, re_ = q.get("at") or 0, q.get("regStart"), q.get("regEnd")
+    sym = str(q.get("symbol") or "")
+    if sym.endswith(("-USD", "-INR")):
+        q["live"], q["nf"] = True, not at or now - at > 240
+        return q
+    if not (rs and re_):
+        q["live"], q["nf"] = False, False
+        return q
+    q["live"] = rs <= now <= re_
+    q["nf"] = (not at or now - at > 240) if q["live"] else (
+        now > re_ and at < re_ + IDX_SETTLE)
+    if q.get("tz") == "America/New_York" and q.get("cur") == "USD" and \
+            not sym.startswith("^") and not sym.endswith("=F"):
+        pa = q.get("priceAt")
+        when = time.strftime("%a %d %b, %H:%M", time.localtime(pa)) \
+            if pa else ""
+        q["mktNote"] = ("US day session open (9:30 am-4 pm New York)."
+                        if q["live"] else
+                        "US day session closed - this is its last price"
+                        + (" (%s India time)" % when if when else "") +
+                        ". Nasdaq and NYSE Arca now also trade 9 pm-4 am "
+                        "New York (23 hours a day since 6 Dec 2026); the "
+                        "price source gives the day session's price only.")
+    return q
+
+
 def asset_quotes(st=None):
     """The other-market rows with their prices, for /api/quotes."""
     out = []
@@ -14435,6 +15471,10 @@ def asset_quotes(st=None):
         if not q or q.get("error"):
             continue
         q = {k: v for k, v in q.items() if k != "hist"}
+        try:
+            other_mark(q)
+        except Exception:
+            pass
         q["symbol"] = a["key"]
         q["section"] = a.get("type")
         q["assetName"] = a.get("name")
@@ -15521,11 +16561,11 @@ def advtax_loop():
 # YouTube's own player, signed in with his OWN YouTube account in his
 # browser (Premium means no adverts) - no password is ever kept here.
 # =========================================================================
-TV_CHANNELS = [["CNBC-TV18", "@cnbctv18"], ["ET Now", "@ETNOW"],
+TV_CHANNELS = [["CNBC-TV18", "@CNBC-TV18"], ["ET Now", "@ETNOW"],
                ["Zee Business", "@ZeeBusiness"],
                ["NDTV Profit", "@NDTVProfitIndia"],
                ["CNBC Awaaz", "@CNBCAwaaz"],
-               ["Bloomberg", "@BloombergTelevision"],
+               ["Bloomberg", "@markets"],
                ["CNBC (US)", "@CNBCtelevision"],
                ["Yahoo Finance", "@YahooFinance"]]
 TV_CACHE = {}
@@ -16096,6 +17136,8 @@ def ask_gemini_web(q, timeout=40, search=None, extra=""):
     (free keys no longer get it), `search` - a short search term - is
     looked up by the dashboard itself instead."""
     if not GEMINI["key"]:
+        if search:                      # 20.24: the backups can answer
+            return ask_gemini_searched(q, search, extra)
         return None, [], "no Gemini key"
     if time.time() < GEM_NOSEARCH["until"]:
         if search:
@@ -16152,6 +17194,315 @@ def ask_gemini_web(q, timeout=40, search=None, extra=""):
     return None, [], last
 
 
+# ---------------------------------------------------------------------------
+# 20.24: TRENDLYNE'S PAGES OF ONE SHARE, read directly - the analyst
+# consensus (equity page, estimates, broker reports), the mutual funds'
+# monthly holdings, and the screeners it passes now (its SWOT). Each page is
+# kept six hours; a page that is not this share's is never used; when
+# Trendlyne asks for a "human check" (too many reads) it is said plainly.
+# ---------------------------------------------------------------------------
+import html as _html_mod  # noqa: E402  (20.24: Trendlyne pages)
+TLP = {}
+
+
+def _tl_text(s):
+    s = re.sub(r"(?s)<script.*?</script>|<style.*?</style>", " ", s)
+    return re.sub(r"\s+", " ", _html_mod.unescape(re.sub(r"<[^>]+>", " ", s)))
+
+
+def _tl_get(kind, sym, life=6 * 3600):
+    """One Trendlyne page of a share (raw HTML), kept six hours."""
+    tail = tl_map().get(re.sub(r"[^A-Z0-9]", "", sym.upper())) or ""
+    m = re.match(r"(\d+)/(.+)$", tail)
+    if not m:
+        raise ValueError("Trendlyne does not list %s" % sym)
+    tid, slug = m.group(1), m.group(2)
+    url = {"equity": "https://trendlyne.com/equity/%s/%s/%s/",
+           "est": "https://trendlyne.com/equity/consensus-estimates/%s/%s/%s/",
+           "reports": "https://trendlyne.com/research-reports/stock/%s/%s/%s/",
+           "mf": "https://trendlyne.com/equity/monthly-mutual-fund-share-"
+                 "holding/%s/%s/latest/%s/",
+           "swot": "https://trendlyne.com/equity/swot-buy-or-sell/%s/%s/%s/"
+                   "strengths/"}[kind] % (tid, sym.upper(), slug)
+    hit = TLP.get(url)
+    if hit and time.time() - hit[0] < life:
+        return hit[1], url
+    try:
+        raw = _tt_get(url, timeout=25)
+    except urllib.error.HTTPError as e:
+        if e.code in (403, 405, 429):
+            raise ValueError("Trendlyne asked for a human check (too many "
+                             "reads from this connection) - try again later")
+        raise
+    if "<title>Human Verification</title>" in raw[:2000]:
+        raise ValueError("Trendlyne asked for a human check (too many reads "
+                         "from this connection) - try again later")
+    if len(raw) < 2000:
+        raise ValueError("Trendlyne sent an empty page")
+    if "/%s/" % sym.upper() not in raw[:60000]:
+        raise ValueError("Trendlyne's page is not %s's" % sym)
+    TLP[url] = (time.time(), raw)
+    if len(TLP) > 80:
+        for k in sorted(TLP, key=lambda x: TLP[x][0])[:30]:
+            TLP.pop(k, None)
+    return raw, url
+
+
+def _tl_rows(raw):
+    out = []
+    for tr in re.findall(r"(?s)<tr[^>]*>(.*?)</tr>", raw):
+        cells = [_tl_text(c).strip() for c in
+                 re.findall(r"(?s)<t[dh][^>]*>(.*?)</t[dh]>", tr)]
+        cells = [c for c in cells if c]
+        if cells:
+            out.append(cells)
+    return out
+
+
+def tl_consensus(sym):
+    """Analyst consensus straight from Trendlyne's pages (dated)."""
+    out = {"ok": False, "sources": []}
+    try:
+        raw, url = _tl_get("equity", sym)
+        t = _tl_text(raw)
+        m = re.search(r"consensus recommendation from (\d+) analysts for .{1,80}? is "
+                      r"((?:STRONG )?(?:BUY|SELL|HOLD|NEUTRAL|ACCUMULATE|REDUCE))", t)
+        if m:
+            out.update(analysts=int(m.group(1)), rec=m.group(2).title())
+            out["sources"].append({"title": "Trendlyne - consensus", "url": url})
+    except Exception as e:
+        out["err1"] = str(e)[:160]
+    try:
+        raw, url = _tl_get("est", sym)
+        t = _tl_text(raw)
+        m = re.search(r"share price target of Rs ([\d,]+(?:\.\d+)?)", t)
+        if m:
+            out["target"] = float(m.group(1).replace(",", ""))
+            g1 = re.search(r"revenue growth forecast of (-?[\d.]+)%", t)
+            g2 = re.search(r"profit growth estimate of (-?[\d.]+)% for (FY\d+)", t)
+            n = re.search(r"based on top (\d+) analyst calls", t)
+            out.update(revG=g1 and float(g1.group(1)), profG=g2 and float(
+                g2.group(1)), fy=g2 and g2.group(2), tCalls=n and int(n.group(1)))
+            out["sources"].append({"title": "Trendlyne - estimates", "url": url})
+    except Exception as e:
+        out["err2"] = str(e)[:160]
+    try:
+        raw, url = _tl_get("reports", sym)
+        t = _tl_text(raw)
+        m = re.search(r"from the last price of ([\d,]+(?:\.\d+)?)", t)
+        if m:
+            out["ltp"] = float(m.group(1).replace(",", ""))
+        reps = []
+        for c in _tl_rows(raw):
+            if len(c) < 8 or not re.fullmatch(r"\d{1,2} \w{3} \d{4}", c[0]):
+                continue
+            if "consensus" in " ".join(c[1:3]).lower():
+                continue
+            call = next((x for x in c[5:] if re.fullmatch(
+                r"(?i)(strong )?(buy|sell|hold|accumulate|reduce|neutral|add|"
+                r"outperform|underperform|market performer?|"
+                r"overweight|underweight)", x)), "")
+            reps.append({"date": c[0], "broker": re.sub(
+                r"\s+(Target|Reco)$", "", c[2]), "target": c[4],
+                         "atReco": c[5].split(" ")[0], "call": call.title()})
+        out["reports"] = reps[:8]
+        if reps:
+            out["sources"].append({"title": "Trendlyne - broker reports",
+                                   "url": url})
+    except Exception as e:
+        out["err3"] = str(e)[:160]
+    out["ok"] = bool(out.get("rec") or out.get("target") or out.get("reports"))
+    return out
+
+
+def tl_mf(sym):
+    out = {"ok": False, "sources": []}
+    try:
+        raw, url = _tl_get("mf", sym)
+        t = _tl_text(raw)
+        m = re.search(r"(\d[\d,]*) MFs bought and (\d[\d,]*) MFs sold .{1,80}? in the "
+                      r"month of (\w{3} \d{4}) for a net change of (-?[\d,]+) stocks", t)
+        if m:
+            out.update(bought=m.group(1), sold=m.group(2), month=m.group(3),
+                       net=m.group(4))
+        for k, rx in (("topBuy", r"([^.|]{3,120}?) was the highest buyer of ([\d,]+) shares in (\w{3} \d{4}) constituting ([\d.]+)%"),
+                      ("topSell", r"([^.|]{3,120}?) was the highest seller of ([\d,]+) shares in (\w{3} \d{4}) constituting ([\d.]+)%")):
+            m = re.search(rx, t)
+            if m:
+                out[k] = {"fund": m.group(1).strip(), "shares": m.group(2),
+                          "month": m.group(3), "pct": m.group(4)}
+        funds = []
+        for c in _tl_rows(raw):
+            if len(c) >= 6 and re.fullmatch(r"[\d,.]+", c[1] or "") and \
+                    re.fullmatch(r"[\d,]+", c[3] or ""):
+                funds.append({"fund": c[0], "aum": c[1], "aumPct": c[2],
+                              "shares": c[3], "chg": c[4], "chgPct": c[5]})
+        funds.sort(key=lambda f: -float(f["shares"].replace(",", "")))
+        out["funds"] = funds[:10]
+        out["nFunds"] = len(funds)
+        if m or funds:
+            out["sources"].append({"title": "Trendlyne - monthly MF holdings",
+                                   "url": url})
+    except Exception as e:
+        out["err1"] = str(e)[:160]
+    try:
+        raw, url = _tl_get("equity", sym)
+        m = re.search(r"Mutual Funds have (increased|decreased) holdings from ([\d.]+)% "
+                      r"to ([\d.]+)% in (\w{3} \d{4}) qtr", _tl_text(raw))
+        if m:
+            out["qtr"] = {"dir": m.group(1), "from": m.group(2), "to": m.group(3),
+                          "q": m.group(4)}
+    except Exception as e:
+        out["err2"] = str(e)[:160]
+    out["ok"] = bool(out.get("month") or out.get("funds") or out.get("qtr"))
+    return out
+
+
+def tl_swot(sym):
+    out = {"ok": False, "sources": [], "groups": {}}
+    try:
+        raw, url = _tl_get("swot", sym)
+    except Exception as e:
+        out["error"] = str(e)[:120]
+        return out
+    parts = re.split(r'<div id="tag_(strengths|weakness|opportunity|threats|others)"', raw)
+    for i in range(1, len(parts) - 1, 2):
+        items = re.findall(r'(?s)<h3 class="swot_h3">\s*<a[^>]*href="([^"]+)"[^>]*>\s*(.*?)\s*</a>', parts[i + 1].split('<div id="tag_')[0])
+        seen, lst = set(), []
+        for u, n in items:
+            n = _tl_text(n).strip()
+            if n and n not in seen:
+                seen.add(n)
+                lst.append({"name": n, "url": u})
+        out["groups"][parts[i]] = lst
+    out["ok"] = any(out["groups"].values())
+    if out["ok"]:
+        out["sources"].append({"title": "Trendlyne - SWOT (its screeners)", "url": url})
+    return out
+def _inr(v):
+    try:
+        return "{:,.2f}".format(float(str(v).replace(",", ""))).rstrip(
+            "0").rstrip(".")
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def company_read(sym, kind, name=""):
+    """20.24: (text, sources) of one of consensus / mf / screens, from
+    Trendlyne's pages - or (None, the reason)."""
+    when = time.strftime("%d %b %Y %H:%M")
+    if kind == "consensus":
+        c = tl_consensus(sym)
+        if not c.get("ok"):
+            return None, c.get("err1") or c.get("err2") or c.get("err3") or \
+                "Trendlyne gave no consensus"
+        with CACHE_LOCK:
+            ltp = (CACHE.get(sym) or {}).get("ltpNum")
+        ltp = ltp or c.get("ltp")
+        lines = ["From Trendlyne, read %s:" % when]
+        if c.get("rec"):
+            lines.append("• Consensus of %s analysts: %s" % (
+                c.get("analysts"), c["rec"].upper()))
+        if c.get("target"):
+            up = (c["target"] / ltp - 1) * 100 if ltp else None
+            lines.append("• Average target ₹%s%s%s" % (
+                _inr(c["target"]), " (from %s calls)" % c["tCalls"]
+                if c.get("tCalls") else "",
+                " - %.1f%% %s the price now (₹%s)" % (
+                    abs(up), "above" if up >= 0 else "below", _inr(ltp))
+                if up is not None else ""))
+        if c.get("fy") and (c.get("revG") is not None or
+                            c.get("profG") is not None):
+            lines.append("• Growth expected in %s: revenue %+.1f%%, "
+                         "profit %+.1f%%" % (c["fy"], c.get("revG") or 0,
+                                              c.get("profG") or 0))
+        if c.get("reports"):
+            lines.append("Latest broker reports:")
+            for r in c["reports"][:6]:
+                lines.append("• %s - %s: %s, target ₹%s (price "
+                             "then ₹%s)" % (r["date"], r["broker"],
+                                                 r["call"] or "?",
+                                                 _inr(r["target"]),
+                                                 _inr(r["atReco"])))
+        return "\n".join(lines), c["sources"]
+    if kind == "mf":
+        m = tl_mf(sym)
+        if not m.get("ok"):
+            return None, m.get("err1") or m.get("err2") or \
+                "Trendlyne gave no fund holdings"
+        lines = ["Mutual funds, from Trendlyne (the funds' monthly "
+                 "disclosures), read %s:" % when]
+        if m.get("month"):
+            lines.append("• %s: %s funds bought, %s sold; net change "
+                         "%s shares" % (m["month"], m["bought"], m["sold"],
+                                        m["net"]))
+        for k, w in (("topBuy", "Biggest buyer"),
+                     ("topSell", "Biggest seller")):
+            x = m.get(k)
+            if x:
+                lines.append("• %s (%s): %s - %s shares (%s%% of the "
+                             "company)" % (w, x["month"], x["fund"],
+                                           x["shares"], x["pct"]))
+        q = m.get("qtr")
+        if q:
+            lines.append("• Quarter to %s: mutual funds' holding %s "
+                         "from %s%% to %s%%" % (
+                             q["q"], "rose" if q["dir"] == "increased"
+                             else "fell", q["from"], q["to"]))
+        if m.get("funds"):
+            lines.append("Largest holders (%s, shares held, change in the "
+                         "month):" % (m.get("month") or "latest month"))
+            for f in m["funds"][:8]:
+                lines.append("• %s: %s (%s)" % (f["fund"], f["shares"],
+                                                    f["chg"]))
+        return "\n".join(lines), m["sources"]
+    w = tl_swot(sym)
+    if not w.get("ok"):
+        return None, w.get("error") or "Trendlyne gave no screens"
+    lines = ["Trendlyne's screeners %s passes now (its SWOT), read %s:" % (
+        sym, when)]
+    for k, label in (("strengths", "Strengths"), ("weakness", "Weaknesses"),
+                     ("opportunity", "Opportunities"),
+                     ("threats", "Threats"), ("others", "Other")):
+        g = w["groups"].get(k) or []
+        lines.append("%s (%d): %s" % (label, len(g), "; ".join(
+            x["name"] for x in g) if g else "none"))
+    return "\n".join(lines), w["sources"]
+
+
+def score_words(d):
+    """20.24: what the score says about the share, in plain words."""
+    groups = {}
+    for p in d["parts"]:
+        if p["pts"] is None:
+            continue
+        g = groups.setdefault(p["group"], [0.0, 0.0])
+        g[0] += p["pts"]
+        g[1] += p["max"]
+    rated = sorted(((g[0] / g[1], k) for k, g in groups.items() if g[1]),
+                   reverse=True)
+    s = d["score"]
+    band = ("strong on most counts" if s >= 70 else "better than average"
+            if s >= 55 else "mixed - about as many weak points as strong"
+            if s >= 40 else "weak on most counts")
+    good = [k.lower() for f, k in rated if f >= 0.7][:3]
+    weak = [k.lower() for f, k in rated if f < 0.4][:3]
+    txt = "%s scores %d of 100: %s." % (d["name"], s, band)
+    if good:
+        txt += " Strongest: %s." % ", ".join(good)
+    if weak:
+        txt += " Weakest: %s." % ", ".join(weak)
+    neutral = [p["name"].lower() for p in d["parts"]
+               if "counted neutral" in str(p["how"])]
+    if neutral:
+        txt += " Not known, counted neutral: %s." % ", ".join(neutral)
+    if d["avail"] < 100:
+        txt += " %d of the 100 points could not be read and are left out." \
+            % (100 - d["avail"])
+    return txt + (" It is a checklist of facts from Screener, NSE and "
+                  "Trendlyne - not a forecast and not advice.")
+
+
 COMPANY_ASK = {
     "consensus": "What is the current analyst consensus for %s (NSE: %s): "
                  "how many analysts rate it buy / hold / sell, and the "
@@ -16177,6 +17528,27 @@ def company_ask(sym, kind):
         return {"ok": False, "error": "Unknown question"}
     with CACHE_LOCK:
         name = (CACHE.get(sym) or {}).get("name") or sym
+    tl_err = ""
+    if kind in ("consensus", "mf", "screens"):
+        # 20.24: read from Trendlyne itself; the AI only says it in short
+        try:
+            text, src = company_read(sym, kind, name)
+        except Exception as e:
+            text, src = None, str(e)[:120]
+        if text:
+            gist, _w = ask_gemini(
+                "Below are figures about %s (NSE: %s), as read from "
+                "Trendlyne. In at most two short plain sentences, say what "
+                "they show. Use ONLY these figures; no advice, no other "
+                "numbers.\n\n%s" % (name, sym, text), "")
+            gist = re.sub(r"\s+", " ", str(gist or "")).strip()
+            return {"ok": True, "text": text + ("\n\nIn short (%s): %s" % (
+                "Gemini" if GEM_LAST["src"] == "gemini" else
+                AI_LAST.get("name") or "the backup AI", gist) if gist else
+                "\n\n(The AI could not add a summary just now - the "
+                "figures above are as read.)"), "sources": src,
+                "direct": True}
+        tl_err = src
     q = (COMPANY_ASK[kind] % ((datetime.date.today().isoformat(), "")
                                if kind == "calendar" else (name, sym)) +
          " Use Google Search. Answer in under 150 words, plain English, a "
@@ -16239,8 +17611,14 @@ def company_ask(sym, kind):
     text, src, err = ask_gemini_web(q, search=(term % short) if "%s" in term
                                     else term, extra=extra)
     if not text:
-        return {"ok": False, "error": err or "No answer"}
-    return {"ok": True, "text": text[:2500], "sources": src}
+        return {"ok": False, "error": (("Trendlyne could not be read (%s); "
+                                        "the news route failed too: " %
+                                        tl_err) if tl_err else "") +
+                (err or "No answer")}
+    if tl_err:                    # 20.24: said plainly where it came from
+        text = ("Trendlyne could not be read just now (%s), so this is "
+                "from recent news instead:\n\n" % tl_err) + text
+    return {"ok": True, "text": text[:2800], "sources": src}
 
 
 def _num_of(r, keys):
@@ -16285,7 +17663,10 @@ def index_info(name):
             continue
         mem.append({"sym": s, "pct": round(pct, 2),
                     "ltp": _num_of(flat, ["lastPrice", "ltP", "last"]),
-                    "vol": _num_of(flat, ["totalTradedVolume", "volume"])})
+                    "vol": _num_of(flat, ["totalTradedVolume", "volume"]),
+                    # 20.24: for the weights and the 52-week column
+                    "ffmc": _num_of(flat, ["ffmc"]),
+                    "near": _num_of(flat, ["nearWKH"])})
     if mem:
         out["adv"] = sum(1 for m in mem if m["pct"] > 0)
         out["dec"] = sum(1 for m in mem if m["pct"] < 0)
@@ -16294,6 +17675,7 @@ def index_info(name):
         out["losers"] = mem[:5]
         out["gainers"] = list(reversed(mem[-5:]))
         out["members"] = len(mem)
+        out["all"] = [dict(m) for m in mem]       # 20.24: the index box
     else:
         out["membersErr"] = err or "NSE did not send the members"
     data, err = IDX_SESSION.fetch("https://www.nseindia.com/api/allIndices",
@@ -16584,6 +17966,16 @@ def tax_load():
     return _read_json(tax_path(), {}) or {}
 
 
+def _tax_hist(d):
+    """20.24: the Taxes file as the History sees it (without its own undo copy)."""
+    return json.loads(json.dumps({k: v for k, v in (d or {}).items() if k != "_undo"}))
+
+
+def _chg_tax_write(d):
+    with TAX_LOCK:
+        _write_json(tax_path(), d)
+
+
 def tax_input(fy):
     d = tax_load()
     return (d.get(fy) or {}) if isinstance(d.get(fy), dict) else {}
@@ -16599,23 +17991,27 @@ def tax_save(fy, inp):
         raise ValueError("Too much to keep")
     with TAX_LOCK:
         d = tax_load()
+        before = _tax_hist(d)
         old = d.get(fy)
         if old is not None:
             d.setdefault("_undo", {})[fy] = old
         inp["saved"] = time.strftime("%Y-%m-%d %H:%M")
         d[fy] = inp
         _write_json(tax_path(), d)
+    chg_record("tax.json", before, _tax_hist(d))      # 20.24: in the History too
     return {"ok": True}
 
 
 def tax_undo(fy):
     with TAX_LOCK:
         d = tax_load()
+        before = _tax_hist(d)
         u = (d.get("_undo") or {}).pop(fy, None)
         if u is None:
             return {"ok": False, "error": "Nothing to undo"}
         d[fy] = u
         _write_json(tax_path(), d)
+    chg_record("tax.json", before, _tax_hist(d))      # 20.24
     return {"ok": True}
 
 
@@ -17565,7 +18961,7 @@ def tax_api(data):
     if act == "ais":
         return tax_ais(fy, data)
     if act == "cgexport":
-        return tax_cg_export(fy)
+        return tax_cg_export(fy, str(data.get("fmt") or "csv"))
     if act == "rulecheck":
         return dict(tax_rule_check(force=True), comp=tax_compute(fy))
     if act == "ruleanswer":
@@ -17738,7 +19134,287 @@ def tax_ais(fy, data):
             "extra": {k: j.get(k) for k in ("rent", "saleOther", "purchaseShares") if _tn(j.get(k))}}
 
 
-def tax_cg_export(fy):
+class _RowTap(object):
+    """A csv writer that also keeps every row written (20.24)."""
+
+    def __init__(self, w):
+        self.w, self.rows = w, []
+
+    def writerow(self, r):
+        self.rows.append(list(r))
+        return self.w.writerow(r)
+
+
+def _cg_sections(rows):
+    """The export's rows cut at the blank lines: [(title, head, rows)]."""
+    secs, cur = [], []
+    for r in rows + [[]]:
+        if r:
+            cur.append(r)
+        elif cur:
+            title = " - ".join(str(x) for x in cur[0] if x not in (None, ""))
+            secs.append((title, cur[1] if len(cur) > 1 else [], cur[2:]))
+            cur = []
+    return secs
+
+
+def _cg_export_out(fy, fmt, rows, csv_text):
+    """20.24: the capital-gains export as CSV (as before), Excel (.xlsx) or
+    PDF - the same rows in each."""
+    base = "Capital gains %s (ITR layout)" % fy
+    if fmt not in ("xlsx", "pdf"):
+        return {"ok": True, "name": base + ".csv", "csv": csv_text}
+    secs = _cg_sections(rows)
+    made = time.strftime("%d %b %Y %H:%M")
+    notes = ["Made by Capital Compass on %s from the accounts (the P&L "
+             "sheet). Check every figure against your broker's capital-gains "
+             "statement before filing." % made,
+             "Schedule 112A: shares bought on or before 31 Jan 2018 need their "
+             "fair market value on 31 Jan 2018 (the grandfathering rule) - "
+             "type it where it says (type it).",
+             "Date blocks: the ITR asks the gains in these periods for the "
+             "interest on late advance tax (section 234C)."]
+    if fmt == "xlsx":
+        sheets = []
+        for k, (title, head, body) in enumerate(secs):
+            out = [[str(x) for x in head]]
+            for r in body:
+                rr = []
+                for x in r:
+                    if isinstance(x, str) and re.fullmatch(
+                            r"\d{4}-\d{2}-\d{2}", x):
+                        try:
+                            x = ("d", (datetime.date.fromisoformat(x) -
+                                       datetime.date(1899, 12, 30)).days)
+                        except ValueError:
+                            pass
+                    rr.append(x)
+                out.append(rr)
+            sheets.append((("Schedule 112A", "Date blocks")[k] if k < 2
+                           else "Part %d" % (k + 1), out))
+        sheets.append(("About", [["Capital gains, FY %s (ITR layout)" % fy]] +
+                       [[s[0]] for s in secs] + [[""]] + [[n] for n in notes]))
+        data = _xlsx_write(sheets)
+        mime = ("application/vnd.openxmlformats-officedocument."
+                "spreadsheetml.sheet")
+    else:
+        data = _pdf_tables("Capital gains, FY %s - in the ITR's layout" % fy,
+                           secs, notes, "Capital Compass - " + made)
+        mime = "application/pdf"
+    return {"ok": True, "name": base + "." + fmt, "mime": mime,
+            "b64": base64.b64encode(data).decode("ascii")}
+
+
+def _pdf_tables(title, secs, notes=(), foot=""):
+    """20.24: a print-quality PDF (A4 across) of tables, made with nothing
+    but Python: Helvetica, each table's heading row repeated on every page,
+    figures to the right, the page number at the foot."""
+    PW, PH, M = 842.0, 595.0, 34.0
+    UP = {"I": 278, "J": 500, "M": 833, "W": 944, "L": 556, "F": 611,
+          "E": 667, "T": 611, "P": 667, "S": 667, "Y": 667, "Z": 611,
+          "O": 778, "Q": 778, "G": 778, "C": 722, "D": 722, "H": 722,
+          "N": 722, "U": 722, "R": 722, "K": 667, "V": 667, "X": 667,
+          "A": 667, "B": 667}
+    LOW = {"i": 222, "j": 222, "l": 222, "f": 278, "t": 278, "r": 333,
+           "m": 833, "w": 722, "k": 500, "s": 500, "v": 500, "x": 500,
+           "y": 500, "z": 500, "c": 500}
+
+    def clean(s):
+        s = "" if s is None else (("%g" % s) if isinstance(s, float) and
+                                  s != int(s) else str(int(s))
+                                  if isinstance(s, float) else str(s))
+        for a, b in (("₹", "Rs "), ("–", "-"), ("—", "-"),
+                     ("’", "'"), ("‘", "'"), ("“", '"'),
+                     ("”", '"'), ("…", "...")):
+            s = s.replace(a, b)
+        return s.encode("latin-1", "replace").decode("latin-1")
+
+    def tw(s, size, bold=False):
+        w = 0
+        for ch in s:
+            if ch.isdigit():
+                w += 556
+            elif ch in " .,:;/!|'[]":
+                w += 278
+            elif ch in "-()":
+                w += 333
+            elif ch.isupper():
+                w += UP.get(ch, 667)
+            elif ch.islower():
+                w += LOW.get(ch, 556)
+            else:
+                w += 584
+        return w * size / 1000.0 * (1.07 if bold else 1.0)
+
+    def esc(s):
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    def wrap(text, width, size, bold=False):
+        lines, cur = [], ""
+        for word in clean(text).split():
+            t = (cur + " " + word).strip()
+            if tw(t, size, bold) <= width or not cur:
+                cur = t
+            else:
+                lines.append(cur)
+                cur = word
+        return lines + ([cur] if cur else []) or [""]
+
+    def isnum(x):
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+    def show(x, dec=None):
+        if isnum(x):
+            if dec is None:
+                dec = 2 if isinstance(x, float) and x != int(x) else 0
+            return ("{:,.%df}" % dec).format(x)
+        return clean(x)
+    pages, ops = [], []
+    st = {"y": PH - M}
+
+    def new_page():
+        if ops:
+            pages.append(list(ops))
+        del ops[:]
+        st["y"] = PH - M
+
+    def text(x, y, s, size, bold=False, grey=False):
+        ops.append("BT %s/F%d %.1f Tf %.2f %.2f Td (%s) Tj ET%s" % (
+            "0.35 g " if grey else "", 2 if bold else 1, size, x, y, esc(s),
+            " 0 g" if grey else ""))
+
+    def line(x1, y1, x2, y2, wdt=0.4):
+        ops.append("%.2f w %.2f %.2f m %.2f %.2f l S" % (wdt, x1, y1, x2, y2))
+    avail = PW - 2 * M
+    text(M, st["y"] - 14, clean(title), 14, True)
+    st["y"] -= 30
+    for stitle, head, body in secs:
+        ncol = max([len(head)] + [len(r) for r in body] + [1])
+        head = [clean(h) for h in head] + [""] * (ncol - len(head))
+        body = [list(r) + [""] * (ncol - len(r)) for r in body]
+        # a column of money shows its paise throughout (1,664.00, not 1,664)
+        decs = [2 if any(isinstance(r[j], float) and r[j] != int(r[j])
+                         for r in body) else 0 for j in range(ncol)]
+        size = 8.0
+        while True:
+            pad = size * 0.9
+            widths = []
+            for j in range(ncol):
+                wd = max([tw(show(r[j], decs[j]), size) for r in body] + [0])
+                hw = max([tw(w, size, True) for w in head[j].split()] +
+                         [tw(head[j], size, True) / 3.2, 0])
+                widths.append(max(wd, hw, size * 2) + 2 * pad)
+            if sum(widths) <= avail or size <= 5.5:
+                break
+            size = max(5.5, size - 0.5)
+        if sum(widths) > avail:          # still too wide: the text columns
+            over = sum(widths) - avail
+            textc = sorted(range(ncol), key=lambda j: -widths[j])
+            for j in textc:
+                if over <= 0:
+                    break
+                if all(isnum(r[j]) or r[j] in ("", None) for r in body):
+                    continue
+                cut = min(over, widths[j] - size * 6)
+                if cut > 0:
+                    widths[j] -= cut
+                    over -= cut
+        extra = (avail - sum(widths)) / ncol if sum(widths) < avail else 0
+        widths = [w + extra for w in widths]
+        hlines = [wrap(head[j], widths[j] - 2 * pad, size, True)
+                  for j in range(ncol)]
+        hh = max(len(x) for x in hlines) * (size + 1.5) + 6
+        rh = size + 5
+        numc = [j for j in range(ncol) if any(isnum(r[j]) for r in body)]
+
+        def header():
+            y = st["y"]
+            ops.append("0.92 g %.2f %.2f %.2f %.2f re f 0 g" % (
+                M, y - hh, avail, hh))
+            x = M
+            for j in range(ncol):
+                for k, ln in enumerate(hlines[j]):
+                    tx = x + widths[j] - pad - tw(ln, size, True) if j in \
+                        numc else x + pad
+                    text(tx, y - 4 - (k + 1) * (size + 1.5) + 1.5, ln, size,
+                         True)
+                x += widths[j]
+            line(M, y - hh, M + avail, y - hh, 0.8)
+            st["y"] = y - hh
+        if st["y"] - 18 - hh - rh * 2 < M + 20:
+            new_page()
+        text(M, st["y"] - 12, clean(stitle), 10.5, True)
+        st["y"] -= 18
+        header()
+        if not body:
+            text(M + pad, st["y"] - rh + 2, "Nothing in this part for the "
+                 "year.", size, False, True)
+            st["y"] -= rh
+        for r in body:
+            if st["y"] - rh < M + 20:
+                new_page()
+                text(M, st["y"] - 12, clean(stitle) + " (continued)", 10.5,
+                     True)
+                st["y"] -= 18
+                header()
+            x = M
+            y = st["y"] - rh + 2.5
+            for j in range(ncol):
+                s = show(r[j], decs[j])
+                room = widths[j] - 2 * pad
+                while s and tw(s, size) > room:
+                    s = s[:-2] + "~" if len(s) > 2 else ""
+                tx = x + widths[j] - pad - tw(s, size) if isnum(r[j]) \
+                    else x + pad
+                text(tx, y, s, size)
+                x += widths[j]
+            st["y"] -= rh
+            line(M, st["y"], M + avail, st["y"], 0.25)
+        st["y"] -= 16
+    for n in notes:
+        for ln in wrap(n, avail, 8.5):
+            if st["y"] - 11 < M + 20:
+                new_page()
+            text(M, st["y"] - 10, ln, 8.5, False, True)
+            st["y"] -= 11.5
+        st["y"] -= 3
+    pages.append(list(ops))
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+            "/Encoding /WinAnsiEncoding >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold "
+            "/Encoding /WinAnsiEncoding >>"]
+    kids = []
+    for i, p in enumerate(pages):
+        p = p + ["BT /F1 7.5 Tf 0.45 g %.2f %.2f Td (%s) Tj ET 0 g" % (
+            M, M - 14, esc(clean("%s   -   page %d of %d" % (
+                foot, i + 1, len(pages)))))]
+        stream = "\n".join(p).encode("latin-1", "replace")
+        objs.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream +
+                    b"\nendstream")
+        objs.append("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] "
+                    "/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> "
+                    "/Contents %d 0 R >>" % (PW, PH, len(objs)))
+        kids.append("%d 0 R" % len(objs))
+    objs[1] = "<< /Type /Pages /Kids [%s] /Count %d >>" % (" ".join(kids),
+                                                         len(kids))
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offs = []
+    for i, o in enumerate(objs):
+        offs.append(buf.tell())
+        body = o if isinstance(o, bytes) else o.encode("latin-1")
+        buf.write(b"%d 0 obj\n" % (i + 1) + body + b"\nendobj\n")
+    xref = buf.tell()
+    buf.write(b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1))
+    for o in offs:
+        buf.write(b"%010d 00000 n \n" % o)
+    buf.write(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n"
+              % (len(objs) + 1, xref))
+    return buf.getvalue()
+
+
+def tax_cg_export(fy, fmt="csv"):
     """The year's share sales in the layout of the ITR's Schedule 112A (and
     the 111A totals by the ITR's date blocks), as CSV for Excel."""
     try:
@@ -17755,7 +19431,7 @@ def tax_cg_export(fy):
     except OSError:
         pass
     out = io.StringIO()
-    w = csv.writer(out)
+    w = _RowTap(csv.writer(out))       # 20.24: the rows kept for Excel / PDF
     w.writerow(["SCHEDULE 112A - long-term gains on listed equity shares (STT paid)", "FY " + fy])
     w.writerow(["Acquired on or before 31 Jan 2018?", "ISIN", "Name of the share", "No. of shares",
                 "Sale price per share", "Full value of consideration", "Cost of acquisition without indexation",
@@ -17785,7 +19461,7 @@ def tax_cg_export(fy):
                                   for r in rows if r.get("tax") == typ and lo < str(r.get("d") or "") <= hi), 2))
             lo = hi
         w.writerow([{"STCG": "111A short-term (20%)", "LTCG": "112A long-term (12.5%)"}[typ]] + vals + [round(sum(vals), 2)])
-    return {"ok": True, "name": "Capital gains %s (ITR layout).csv" % fy, "csv": out.getvalue()}
+    return _cg_export_out(fy, fmt, w.rows, out.getvalue())
 
 
 TAXRULE = {"running": False}
@@ -18177,7 +19853,8 @@ def tv_calls_scan():
             return
         syms = _nse_symbol_set()
         now = time.time()
-        calls = [c for c in d.get("calls") or [] if now - c.get("ts", 0) < 7 * 86400]
+        # 20.24: kept 400 days for the TV-call scorecard (the box shows 7)
+        calls = [c for c in d.get("calls") or [] if now - c.get("ts", 0) < 400 * 86400]
         for c in j if isinstance(j, list) else []:
             try:
                 src = cands[int(c.get("i"))]
@@ -18186,6 +19863,8 @@ def tv_calls_scan():
             sym = str(c.get("sym") or "").strip().upper()
             if sym not in syms or str(c.get("call") or "").upper() not in ("BUY", "SELL"):
                 continue
+            if not m24_name_ok(sym, "%s %s" % (src.get("title") or "", src.get("desc") or "")):
+                continue                  # 20.24: not this company's call
             cid = hashlib.sha1((sym + str(src.get("title"))).encode()).hexdigest()[:10]
             if any(x["id"] == cid for x in calls):
                 continue
@@ -18195,7 +19874,7 @@ def tv_calls_scan():
                           "analyst": str(c.get("analyst") or "")[:60], "channel": str(c.get("channel") or "")[:40],
                           "horizon": str(c.get("horizon") or "")[:20], "title": str(src.get("title"))[:200],
                           "link": src.get("link") or ""})
-        d["calls"], d["seen"] = calls[-300:], list(seen)[-3000:]
+        d["calls"], d["seen"] = calls[-3000:], list(seen)[-3000:]
         _write_json(TVCALL_FILE, d)
         TVCALL["error"] = ""
     finally:
@@ -19378,14 +21057,15 @@ WHY_MAX_ASKS = 4          # 20.17: questions per index per session, at most
 # 20.18: each market's own trading hours, in its own time zone (so the
 # changes to and from summer time are followed by themselves). The reason
 # for a move is asked ONLY while that market is trading - asking at night
-# brings the same answer again. India: 9:15 to 3:15 (after that it is the
+# brings the same answer again. India: 9:15 to 3:30 (20.24; after that the
+# closing auction, for F&O shares only, runs to 3:40 -
 # closing auction, the market no longer moves on news). Markets that trade
 # round the clock (currencies, oil, metals, bonds) are open from Sunday 6 pm
 # to Friday 5 pm New York time, less the daily 5-6 pm break; crypto always.
 WHY_SESSIONS = {
-    "NIFTY 50": ("Asia/Kolkata", "09:15", "15:15"),
-    "SENSEX": ("Asia/Kolkata", "09:15", "15:15"),
-    "INDIA VIX": ("Asia/Kolkata", "09:15", "15:15"),
+    "NIFTY 50": ("Asia/Kolkata", "09:15", "15:30"),
+    "SENSEX": ("Asia/Kolkata", "09:15", "15:30"),
+    "INDIA VIX": ("Asia/Kolkata", "09:15", "15:30"),
     "INDIA 10Y": ("Asia/Kolkata", "09:00", "17:00"),
     "NASDAQ": ("America/New_York", "09:30", "16:00"),
     "S&P 500": ("America/New_York", "09:30", "16:00"),
@@ -19464,7 +21144,7 @@ def why_session(label):
     one date from start to finish."""
     c = INDEX_BY.get(label)
     s = WHY_SESSIONS.get(label) or WHY_GROUP_SESSIONS.get(
-        c[2] if c else "") or ("Asia/Kolkata", "09:15", "15:15")
+        c[2] if c else "") or ("Asia/Kolkata", "09:15", "15:30")
     every_day = len(s) > 3 and s[3] == "all"
     now = _why_now(s[0])
     if s[1] == "fx":
@@ -19487,6 +21167,159 @@ def why_session(label):
         while not every_day and d.weekday() >= 5:
             d -= datetime.timedelta(days=1)
     return open_now, d.isoformat()
+
+
+# 20.24: US exchange holidays and early closes (NYSE / Nasdaq calendars for
+# 2026-2027). Since 6 Dec 2026 Nasdaq and NYSE Arca also trade shares 9 pm-4
+# am New York (23 hours a day, Sunday 9 pm to Friday 8 pm, pause 8-9 pm), but
+# the indices (S&P 500, Nasdaq Composite, Dow) are still the day session's,
+# 9:30 am-4 pm New York - so they count as open only then.
+US_HOLIDAYS = {"2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03",
+               "2026-05-25", "2026-06-19", "2026-07-03", "2026-09-07",
+               "2026-11-26", "2026-12-25", "2027-01-01", "2027-01-18",
+               "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18",
+               "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"}
+US_EARLY = {"2026-11-27": "13:00", "2026-12-24": "13:00",
+            "2027-11-26": "13:00"}
+IDX_SETTLE = 120        # seconds after the close before a figure is "the close"
+
+
+def index_session(label):
+    """20.24: {"open": trading now?, "day": the date of its latest session,
+    "closedAt": when that session ended (epoch; None while open)} by the
+    market's own clock - or None for a market with no known hours."""
+    c = INDEX_BY.get(label)
+    if label in INDIA_INDICES:
+        s = ("Asia/Kolkata", "09:15", "15:30")
+    else:
+        s = WHY_SESSIONS.get(label) or WHY_GROUP_SESSIONS.get(
+            c[2] if c else "")
+    if not s:
+        return None
+    if len(s) > 3 and s[3] == "all":
+        return {"open": True, "day": datetime.date.today().isoformat(),
+                "closedAt": None}
+    if label == "BRENT":
+        # ICE Brent: 1 am-11 pm London, Monday to Friday (Sunday's opening
+        # at 11 pm runs on into Monday) - closed 11 pm-1 am every night
+        now = _why_now("Europe/London")
+        wd, hm = now.weekday(), now.strftime("%H:%M")
+        if (wd < 5 and "01:00" <= hm < "23:00") or (wd == 6 and hm >= "23:00") \
+                or (wd == 0 and hm < "01:00"):
+            return {"open": True, "day": now.date().isoformat(),
+                    "closedAt": None}
+        d = now.date()
+        if not (wd < 5 and hm >= "23:00"):
+            d -= datetime.timedelta(days=1)
+            while d.weekday() >= 5:
+                d -= datetime.timedelta(days=1)
+        end = datetime.datetime.combine(d, datetime.time(23, 0),
+                                        tzinfo=now.tzinfo)
+        return {"open": False, "day": d.isoformat(),
+                "closedAt": end.timestamp()}
+    now = _why_now(s[0])
+    if s[1] == "fx":
+        sh = now + datetime.timedelta(hours=6)
+        if sh.weekday() < 5 and sh.hour != 23:
+            return {"open": True, "day": sh.date().isoformat(),
+                    "closedAt": None}
+        d = sh.date()
+        if not (sh.weekday() < 5 and sh.hour == 23):
+            while d.weekday() >= 5:
+                d -= datetime.timedelta(days=1)
+        end = datetime.datetime.combine(d, datetime.time(23, 0),
+                                        tzinfo=now.tzinfo) - \
+            datetime.timedelta(hours=6)
+        return {"open": False, "day": d.isoformat(),
+                "closedAt": end.timestamp()}
+    us = s[0] == "America/New_York"
+
+    def trading(d):
+        if d.weekday() >= 5:
+            return False
+        if label in INDIA_INDICES:
+            return is_trading_day(d)
+        return not (us and d.isoformat() in US_HOLIDAYS)
+
+    def shut(d):
+        return (US_EARLY.get(d.isoformat()) if us else None) or s[2]
+    hm, d = now.strftime("%H:%M"), now.date()
+    if trading(d) and s[1] <= hm < shut(d):
+        return {"open": True, "day": d.isoformat(), "closedAt": None}
+    if not (trading(d) and hm >= shut(d)):
+        for _ in range(12):
+            d -= datetime.timedelta(days=1)
+            if trading(d):
+                break
+    h, m = (int(x) for x in shut(d).split(":"))
+    end = datetime.datetime.combine(d, datetime.time(h, m),
+                                    tzinfo=now.tzinfo)
+    return {"open": False, "day": d.isoformat(), "closedAt": end.timestamp()}
+
+
+def index_mark(r, now=None):
+    """20.24: one strip row as it stands NOW (asked at every request, so a
+    Mac just woken from sleep never shows a verdict from before it slept):
+    open by the clock; "nofetch" when the figure is not the latest - open and
+    no fresh reading for 4 minutes (10 for a big-move guest), or closed and
+    read before its latest close; "closeOf" - the date of that close."""
+    try:
+        s = index_session(r.get("name"))
+    except Exception:
+        s = None
+    if not s:
+        return r
+    now = now or time.time()
+    r = dict(r, open=s["open"])
+    when = r.get("when") or 0
+    if s["open"]:
+        r["nofetch"] = not when or now - when > (600 if r.get("alert")
+                                                  else 240)
+        r.pop("closeOf", None)
+    else:
+        r["nofetch"] = not when or when < s["closedAt"] + IDX_SETTLE
+        d = datetime.date.fromisoformat(s["day"])
+        r["closeOf"] = "%s %d %s" % (d.strftime("%a"), d.day, d.strftime("%b"))
+    return r
+
+
+# 20.24: a further source for the strip when Moneycontrol and CNBC fail
+YAHOO_IDX_SYM = {"NIFTY 50": "^NSEI", "SENSEX": "^BSESN",
+                 "INDIA VIX": "^INDIAVIX", "NASDAQ": "^IXIC",
+                 "S&P 500": "^GSPC", "DOW": "^DJI", "RUSSELL 2000": "^RUT",
+                 "FTSE": "^FTSE", "DAX": "^GDAXI", "CAC": "^FCHI",
+                 "NIKKEI": "^N225", "HANG SENG": "^HSI", "KOSPI": "^KS11",
+                 "STRAITS TIMES": "^STI", "ASX 200": "^AXJO",
+                 "USD/INR": "INR=X", "EUR/INR": "EURINR=X",
+                 "GBP/INR": "GBPINR=X", "EUR/USD": "EURUSD=X",
+                 "USD/JPY": "JPY=X", "GBP/USD": "GBPUSD=X",
+                 "DOLLAR INDEX": "DX-Y.NYB", "BRENT": "BZ=F",
+                 "WTI CRUDE": "CL=F", "NATURAL GAS": "NG=F", "GOLD": "GC=F",
+                 "SILVER": "SI=F", "COPPER": "HG=F", "BITCOIN": "BTC-USD",
+                 "ETHER": "ETH-USD"}
+
+
+def yahoo_index_quote(label):
+    ys = YAHOO_IDX_SYM.get(label)
+    # Yahoo's Indian figures can lag: used for them only when NSE is shut
+    if not ys or (label in INDIA_INDICES and in_market_hours()):
+        return None
+    raw = urllib.request.urlopen(urllib.request.Request(
+        "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=1d"
+        "&interval=1d" % urllib.parse.quote(ys), headers={
+            "User-Agent": "Mozilla/5.0", "Accept": "application/json"}),
+        timeout=10).read()
+    m = json.loads(raw.decode("utf-8", "replace"))["chart"]["result"][0][
+        "meta"]
+    if str(m.get("symbol") or "").upper() != ys.upper():
+        return None                      # never another market's figure
+    last, prev = m.get("regularMarketPrice"), m.get("chartPreviousClose")
+    if not last or not prev:
+        return None
+    return {"name": label, "last": round(float(last), 2),
+            "chg": round(float(last) - float(prev), 2),
+            "pct": round((float(last) / float(prev) - 1) * 100, 2),
+            "src": "Yahoo", "priceAt": m.get("regularMarketTime")}
 
 
 def why_due(label, pct, stale=False):
@@ -19617,7 +21450,8 @@ def index_quote(label):
     else:
         r = None
         for fn in (lambda: mc_index_quote(label),
-                   lambda: cnbc_quotes([label]).get(label)):
+                   lambda: cnbc_quotes([label]).get(label),
+                   lambda: yahoo_index_quote(label)):
             try:
                 got = fn()
                 if got and got.get("last"):
@@ -19652,6 +21486,9 @@ def fetch_indices(with_guests=None):
         with_guests = time.time() - GUEST_CHECK["at"] > 600
     others = [c[0] for c in INDEX_CATALOG if c[0] not in pins]
     labels = list(pins) + (others if with_guests else [])
+    # 20.24: a guest on the strip for its big move is read every round too
+    labels += [lbl for lbl in others if lbl not in labels and
+               (TICKER["last"].get(lbl) or {}).get("guest")]
     if with_guests:
         GUEST_CHECK["at"] = time.time()
     try:
@@ -19705,6 +21542,10 @@ def fetch_indices(with_guests=None):
             # own trading calendar, and leave the rest unknown
             r["open"] = (in_market_hours() if r["name"] in INDIA_INDICES
                          else None)
+        try:                       # 20.24: the clock decides (index_session)
+            r["open"] = index_mark(r)["open"]
+        except Exception:
+            pass
         c = INDEX_BY.get(r["name"]) or ("", "", "", "", False, False)
         r["country"] = c[3]
         r["group"] = c[2]
@@ -22012,15 +23853,23 @@ def _pick_news(sym, pool):
                    for x in terms)
     for it in pool:
         t = it.get("title") or ""
-        if (it.get("age") if it.get("age") is not None else 99) > 24:
+        if (it.get("age") if it.get("age") is not None else 99) > \
+                PICKS.get("win", 24):
             continue
         if hit(t) and title_key(t) not in seen:
             seen.add(title_key(t))
             out.append(it)
     q = " ".join(name.split()[:3]) if name else (terms[0] if terms else sym)
-    for it in google_news(q, limit=10):
+    # 20.24: Google sometimes sends nothing when asked many times in a
+    # row - asked once more after a pause
+    found = google_news(q, limit=10)
+    if not found:
+        time.sleep(2)
+        found = google_news(q, limit=10)
+    for it in found:
         a = it.get("age")
-        if a is None or a > 24 or title_key(it["title"]) in seen:
+        if a is None or a > PICKS.get("win", 24) or \
+                title_key(it["title"]) in seen:
             continue
         # the company's own full name, as whole words - "bank" alone or
         # "itc" inside "switch" is someone else's story
@@ -22237,9 +24086,14 @@ def picks_run(force=False):
         return
     today = datetime.date.today().isoformat()
     old = picks_read()
+    only = None
     if not force and old.get("day") == today:
-        return
-    if not force and time.time() - PICKS["tried"] < 1800:
+        # 20.24: the shares Gemini could not read (busy, quota) are tried
+        # again by themselves every 20 minutes, the rest kept
+        if not old.get("missed") or time.time() - PICKS["tried"] < 1200:
+            return
+        only = set(old["missed"])
+    elif not force and time.time() - PICKS["tried"] < 1800:
         return                            # a failed try waits half an hour
     PICKS["tried"] = time.time()
     if not GEMINI["key"]:
@@ -22247,12 +24101,15 @@ def picks_run(force=False):
         return
     PICKS["running"] = True
     PICKS["error"] = ""
+    PICKS["win"] = _pick_window()         # 20.24: Monday reads Friday's too
     try:
         blank, held = _pick_groups()
         pool = [it for it in (NEWS.get("items") or []) +
                 (NEWS.get("globalAll") or []) if it.get("title")]
         news = {}
         allsyms = held + blank
+        if only is not None:
+            allsyms = [s for s in allsyms if s in only]
         for i, s in enumerate(allsyms):
             PICKS["step"] = "reading the news of %d of %d shares" % (
                 i + 1, len(allsyms))
@@ -22264,6 +24121,7 @@ def picks_run(force=False):
         syms = [s for s in allsyms if s in news]
         heads = []                         # every numbered headline
         answered = 0
+        missed = []                        # 20.24: shares not read
         for i in range(0, len(syms), 20):
             part = syms[i:i + 20]
             PICKS["step"] = "Gemini is reading (%d of %d)" % (
@@ -22279,10 +24137,21 @@ def picks_run(force=False):
                     heads.append(it)
                     lines.append("  %d. %s" % (len(heads), it["title"]))
                 q.append("%s %s\n%s" % (s, tag, "\n".join(lines)))
-            ans, err = ask_gemini("\n\n".join(q), PICK_STYLE, timeout=60)
+            # 20.24: a busy model (503) is asked again after a pause - a batch
+            # that is not read loses twenty shares' calls
+            for n_try in range(3):
+                ans, err = ask_gemini("\n\n".join(q), PICK_STYLE, timeout=60)
+                if ans or "quota" in str(err).lower() or \
+                        "key refused" in str(err):
+                    break
+                PICKS["step"] = "Gemini is busy - trying again (%d of 3)" % (
+                    n_try + 2)
+                time.sleep(10 * (n_try + 1))
             if not ans:
                 PICKS["error"] = "Gemini did not answer: %s" % str(err)[:100]
+                missed += part
                 if "quota" in str(err).lower():
+                    missed += syms[i + 20:]
                     break                 # the rest would fail the same way
                 continue
             answered += 1
@@ -22313,26 +24182,42 @@ def picks_run(force=False):
         st = load_state()
         mine = set(str(s).upper() for s in allsyms)
         mine |= set(str(s).upper() for s in (st.get("watchlist") or []))
+        mine |= my_symbols(st)            # 20.24: and what the Accounts hold
         if syms and not answered:
             # nothing came back - keep yesterday's stamp so it tries again
             return
-        rows += _pick_outside(pool, mine)
+        if only is None:
+            # 20.24: the technical scan of the NIFTY 500 with the news
+            PICKS["step"] = "scanning the NIFTY 500 and the news for opportunities"
+            rows += _pick_opps(pool, mine)
+        else:
+            # a second try for the shares not read: the rest as they were
+            rows += [r for r in old.get("rows") or [] if r.get("sym") not in only]
         PICKS["step"] = "reading futures and options ideas"
         try:
-            rows += _pick_fno()
+            rows += _pick_fno() if only is None else []
         except Exception as e:
             PICKS["error"] = "F&O ideas: %s" % str(e)[:80]
         PICKS["step"] = "reading the other markets you invest in"
         try:
-            rows += _pick_markets()
+            rows += _pick_markets() if only is None else []
         except Exception as e:
             PICKS["error"] = "Other markets: %s" % str(e)[:80]
         order = {"SELL": 0, "HOLD": 1, "BUY": 2}
         rows.sort(key=lambda r: (r["group"] == "outside", order.get(
             r["call"], 3), r["sym"]))
-        _write_json(PICKS_FILE, {"day": today, "at": time.strftime("%H:%M"),
-                                 "rows": rows, "read": len(syms),
-                                 "blank": len(blank), "held": len(held)})
+        _write_json(PICKS_FILE, {
+            "day": today, "at": old.get("at") if only is not None else
+            time.strftime("%H:%M"), "rows": rows,
+            "read": old.get("read", 0) if only is not None else len(syms),
+            "blank": len(blank), "held": len(held),
+            # 20.24: what Gemini could not read, tried again by itself
+            "missed": sorted(set(missed)), "win": round(PICKS["win"]),
+            "more": time.strftime("%H:%M") if only is not None else "",
+            "oppNote": PICKS.get("oppNote", "") if only is None else
+            old.get("oppNote", "")})
+        if not missed:
+            PICKS["error"] = ""
         try:
             picks_archive(picks_read())
         except Exception:
@@ -22385,7 +24270,10 @@ def picks_archive(d):
                      "group": r.get("group"), "kind": r.get("kind"),
                      "title": str(r.get("title") or "")[:200],
                      "link": r.get("link") or "", "source": r.get("source")
-                     or "", "px": px})
+                     or "", "px": px,
+                     # 20.24: an opportunity's levels, checked in Past
+                     "entry": r.get("entry"), "target": r.get("target"),
+                     "stop": r.get("stop"), "market": r.get("market")})
     h[day] = {"at": d.get("at", ""), "rows": rows}
     cut = (datetime.date.today() - datetime.timedelta(days=400)).isoformat()
     h = {k: v for k, v in h.items() if k >= cut}
@@ -22459,6 +24347,10 @@ def picks_history(days=7):
                               x["since"] < 0 if r["call"] == "SELL" else
                               x["since"] > -2)
                 scored.append(x)
+            try:
+                _m24_levels(x, k)         # 20.24: target or stop first
+            except Exception:
+                pass
             rows.append(x)
         out_days.append({"day": k, "at": h[k].get("at", ""), "rows": rows})
     summ = {}
@@ -22489,7 +24381,13 @@ def picks_payload():
             "today": d.get("day") == datetime.date.today().isoformat(),
             "rows": d.get("rows") or [], "read": d.get("read", 0),
             "running": PICKS["running"], "step": PICKS["step"],
-            "error": PICKS["error"]}
+            "error": PICKS["error"],
+            # 20.24: shares Gemini could not read yet, the news window, the
+            # opportunities' own notes and their second scan
+            "missed": d.get("missed") or [], "win": d.get("win"),
+            "more": d.get("more", ""), "oppNote": d.get("oppNote", ""),
+            "oppAt": d.get("oppAt", ""),
+            "oppRunning": bool(PICKS.get("oppRunning"))}
 
 
 # ---------------------------------------------------------------------------
@@ -22658,7 +24556,7 @@ def shared_flow(cid):
     flow = flow.replace("name: CAS news to the phone",
                         "name: CAS news to the phone (copy %s)" % cid)
     flow = flow.replace("group: news\n", "group: news-%s\n" % cid.lower())
-    for k in ("NTFY_TOPIC", "WATCH", "GEMINI_KEY"):
+    for k in ("NTFY_TOPIC", "WATCH", "GEMINI_KEY", "WEBPUSH"):
         flow = flow.replace("secrets.%s }}" % k, "secrets.%s_%s }}" % (k, cid))
     return flow
 # a fine-grained token cannot make a repository unless it covers "All
@@ -22752,7 +24650,8 @@ def cloud_setup_shared():
                     "key (%s)." % key.get("message", c)}
         watch = json.dumps(cloud_watch(), separators=(",", ":"))
         for name, value in (("NTFY_TOPIC", topic), ("WATCH", watch),
-                            ("GEMINI_KEY", GEMINI.get("key") or "")):
+                            ("GEMINI_KEY", GEMINI.get("key") or ""),
+                            ("WEBPUSH", wp_cloud_value(topic))):
             if not value:
                 continue
             ok, err = _cloud_secret(token, repo, "%s_%s" % (name, cid), value,
@@ -22939,7 +24838,8 @@ def cloud_setup(token):
                            else profile_read())
         watch = json.dumps(cloud_watch(), separators=(",", ":"))
         for name, value in (("NTFY_TOPIC", topic), ("WATCH", watch),
-                            ("GEMINI_KEY", GEMINI.get("key") or "")):
+                            ("GEMINI_KEY", GEMINI.get("key") or ""),
+                            ("WEBPUSH", wp_cloud_value(topic))):
             if not value:
                 continue
             ok, err = _cloud_secret(token, repo, name, value, key)
@@ -23016,6 +24916,7 @@ def cloud_sync(force=False):
     if not force and cw["held"] and named < 0.6 * len(cw["held"]):
         return
     CLOUD["at"] = time.time()
+    threading.Thread(target=wp_cloud_sync, daemon=True).start()   # 20.24
     watch = json.dumps(cw, separators=(",", ":"))
     h = hashlib.sha1(watch.encode()).hexdigest()
     try:
@@ -23257,7 +25158,38 @@ def fmt_inr(v):
         return str(v)
 
 
-CLOUD_RUNS = {"at": 0, "last": 0, "stalled": False}
+CLOUD_RUNS = {"at": 0, "last": 0, "stalled": False, "today": 0}
+CLOUD_KICK = {"at": 0, "ok": None, "error": "", "when": "", "busy": False}
+
+
+def cloud_kick(force=False):
+    """20.24: asks GitHub to start the phone-news program now (a
+    workflow_dispatch) - when GitHub has not run it for two hours, and when
+    the dashboard stops (so the laptop-off copy is fresh as he leaves).
+    Never while a run is already waiting or running; at most every 30
+    minutes. True when a run is under way or was asked for."""
+    d = cloud_read()
+    token = cloud_token(d)
+    if not (d.get("on") and token and d.get("repo")):
+        return False
+    if not force and time.time() - CLOUD_KICK["at"] < 1800:
+        return bool(CLOUD_KICK["ok"])
+    CLOUD_KICK["at"] = time.time()
+    wf = os.path.basename(cloud_flow_path(d))
+    c, j, _h = gh_api("GET", "/repos/%s/actions/workflows/%s/runs?per_page=5"
+                      % (d["repo"], wf), token, timeout=15)
+    if c == 200 and any(r.get("status") != "completed"
+                        for r in j.get("workflow_runs") or []):
+        CLOUD_KICK.update(ok=True, busy=True, error="",
+                          when=time.strftime("%H:%M"))
+        return True
+    c, j, _h = gh_api("POST", "/repos/%s/actions/workflows/%s/dispatches"
+                      % (d["repo"], wf), token, {"ref": "main"}, timeout=15)
+    ok = c == 204
+    CLOUD_KICK.update(ok=ok, busy=False, when=time.strftime("%H:%M"),
+                      error="" if ok else "GitHub: %s" % (
+                          (j or {}).get("message") or c))
+    return ok
 
 
 def cloud_stalled():
@@ -23276,11 +25208,15 @@ def cloud_stalled():
     CLOUD_RUNS["at"] = time.time()
     try:
         c, j, _h = gh_api("GET", "/repos/%s/actions/workflows/%s/runs"
-                          "?per_page=3" % (d["repo"], os.path.basename(
+                          "?per_page=30" % (d["repo"], os.path.basename(
                               cloud_flow_path(d))), token, timeout=15)
         if c != 200:
             return CLOUD_RUNS["stalled"]
         last = 0
+        today = datetime.datetime.utcnow().strftime("%Y-%m-%d")
+        CLOUD_RUNS["today"] = sum(
+            1 for r in j.get("workflow_runs") or []
+            if str(r.get("created_at") or "")[:10] == today)
         for r in j.get("workflow_runs") or []:
             try:
                 t = datetime.datetime.strptime(
@@ -23294,6 +25230,8 @@ def cloud_stalled():
         wake = now.replace(hour=7, minute=30, second=0).timestamp()
         CLOUD_RUNS["stalled"] = bool(last) and time.time() - max(
             last, wake) > 2 * 3600
+        if CLOUD_RUNS["stalled"]:
+            cloud_kick()                 # 20.24: ask GitHub for a run
     except Exception:
         pass
     return CLOUD_RUNS["stalled"]
@@ -23370,10 +25308,102 @@ def ghb_code():
     return c
 
 
-def _ghb_derive(code, salt):
-    clean = re.sub(r"[^A-Z0-9]", "", str(code or "").upper())
-    return hashlib.scrypt(clean.encode(), salt=salt, n=2 ** 14, r=8, p=1,
-                          dklen=32)
+# 20.24: the lock's key is made from the recovery code with PBKDF2-HMAC-
+# SHA256 (600,000 rounds), which every Python 3 has. 20.18-20.23 used scrypt,
+# which Apple's own python3 lacks ("module 'hashlib' has no attribute
+# 'scrypt'" - his backup never ran). Copies made with scrypt (CCB1, on other
+# computers) still open: with hashlib.scrypt where there is one, else with
+# the slow pure-Python scrypt below (up to a minute - only on a restore).
+GHB_ITER = 600000
+GHB_METHODS = {b"CCB1": "scrypt (N=16384, r=8)",
+               b"CCB2": "PBKDF2-HMAC-SHA256"}
+
+
+def _ghb_derive(code, salt, method="scrypt", rounds=GHB_ITER):
+    clean = re.sub(r"[^A-Z0-9]", "", str(code or "").upper()).encode()
+    if method == "pbkdf2":
+        return hashlib.pbkdf2_hmac("sha256", clean, salt, rounds, dklen=32)
+    if hasattr(hashlib, "scrypt"):
+        try:
+            return hashlib.scrypt(clean, salt=salt, n=2 ** 14, r=8, p=1,
+                                  dklen=32)
+        except (ValueError, MemoryError):
+            pass                         # an OpenSSL built without scrypt
+    return _scrypt_py(clean, salt, 2 ** 14, 8, 1, 32)
+
+
+def _salsa8(b):
+    """The Salsa20/8 core (RFC 7914), on 16 words."""
+    x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 = b
+    m = 0xffffffff
+
+    def rl(v, c):
+        v &= m
+        return ((v << c) | (v >> (32 - c))) & m
+    for _ in range(4):
+        x4 ^= rl(x0 + x12, 7)
+        x8 ^= rl(x4 + x0, 9)
+        x12 ^= rl(x8 + x4, 13)
+        x0 ^= rl(x12 + x8, 18)
+        x9 ^= rl(x5 + x1, 7)
+        x13 ^= rl(x9 + x5, 9)
+        x1 ^= rl(x13 + x9, 13)
+        x5 ^= rl(x1 + x13, 18)
+        x14 ^= rl(x10 + x6, 7)
+        x2 ^= rl(x14 + x10, 9)
+        x6 ^= rl(x2 + x14, 13)
+        x10 ^= rl(x6 + x2, 18)
+        x3 ^= rl(x15 + x11, 7)
+        x7 ^= rl(x3 + x15, 9)
+        x11 ^= rl(x7 + x3, 13)
+        x15 ^= rl(x11 + x7, 18)
+        x1 ^= rl(x0 + x3, 7)
+        x2 ^= rl(x1 + x0, 9)
+        x3 ^= rl(x2 + x1, 13)
+        x0 ^= rl(x3 + x2, 18)
+        x6 ^= rl(x5 + x4, 7)
+        x7 ^= rl(x6 + x5, 9)
+        x4 ^= rl(x7 + x6, 13)
+        x5 ^= rl(x4 + x7, 18)
+        x11 ^= rl(x10 + x9, 7)
+        x8 ^= rl(x11 + x10, 9)
+        x9 ^= rl(x8 + x11, 13)
+        x10 ^= rl(x9 + x8, 18)
+        x12 ^= rl(x15 + x14, 7)
+        x13 ^= rl(x12 + x15, 9)
+        x14 ^= rl(x13 + x12, 13)
+        x15 ^= rl(x14 + x13, 18)
+    return [(a + v) & m for a, v in zip(b, (
+        x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14,
+        x15))]
+
+
+def _scrypt_py(pw, salt, n, r, p, dklen):
+    """scrypt (RFC 7914) in plain Python, for a Python without it."""
+    words = 32 * r
+    fmt = "<%dI" % words
+    blk = hashlib.pbkdf2_hmac("sha256", pw, salt, 1, p * 128 * r)
+    out = b""
+
+    def mix(bb):
+        x = bb[-16:]
+        ys = []
+        for i in range(2 * r):
+            x = _salsa8([a ^ c for a, c in zip(x, bb[16 * i:16 * i + 16])])
+            ys.append(x)
+        return [w for y in ys[0::2] for w in y] + \
+            [w for y in ys[1::2] for w in y]
+    for i in range(p):
+        x = list(struct.unpack(fmt, blk[128 * r * i:128 * r * (i + 1)]))
+        v = []
+        for _ in range(n):
+            v.append(struct.pack(fmt, *x))
+            x = mix(x)
+        for _ in range(n):
+            j = x[16 * (2 * r - 1)] & (n - 1)
+            x = mix([a ^ c for a, c in zip(x, struct.unpack(fmt, v[j]))])
+        out += struct.pack(fmt, *x)
+    return hashlib.pbkdf2_hmac("sha256", pw, out, 1, dklen)
 
 
 def _secretbox(key, msg):
@@ -23410,14 +25440,32 @@ def ghb_pack():
         "v": 1, "made": time.strftime("%Y-%m-%d %H:%M"), "version": VERSION,
         "files": files}).encode())
     salt = secrets.token_bytes(16)
-    return (b"CCB1" + salt + _secretbox(_ghb_derive(ghb_code(), salt), body),
-            sorted(files))
+    # 20.24: "CCB2" + the rounds + salt: PBKDF2, which every Python has
+    key = _ghb_derive(ghb_code(), salt, "pbkdf2", GHB_ITER)
+    return (b"CCB2" + struct.pack(">I", GHB_ITER) + salt +
+            _secretbox(key, body), sorted(files))
+
+
+def ghb_method(blob):
+    """Which lock a backup file uses, in words."""
+    m = GHB_METHODS.get(bytes(blob[:4]))
+    if m and blob[:4] == b"CCB2" and len(blob) >= 8:
+        m += ", %s rounds" % "{:,}".format(struct.unpack(">I", blob[4:8])[0])
+    return m or "not a Capital Compass backup"
 
 
 def ghb_unpack(blob, code):
-    if blob[:4] != b"CCB1":
+    if blob[:4] == b"CCB1":
+        key, box = _ghb_derive(code, blob[4:20]), blob[20:]
+    elif blob[:4] == b"CCB2" and len(blob) > 28:
+        rounds = struct.unpack(">I", blob[4:8])[0]
+        if not 1000 <= rounds <= 50000000:
+            return None
+        key = _ghb_derive(code, blob[8:24], "pbkdf2", rounds)
+        box = blob[24:]
+    else:
         return None
-    plain = _secretbox_open(_ghb_derive(code, blob[4:20]), blob[20:])
+    plain = _secretbox_open(key, box)
     if plain is None:
         return None
     return json.loads(gzip.decompress(plain).decode("utf-8"))
@@ -23458,8 +25506,13 @@ def ghb_run(force=False):
             GHB["error"] = err[:120]
             return False
         GHB["error"] = ""
+        meth = st.get("methods") if isinstance(st.get("methods"), dict) \
+            else {}
+        meth[today] = ghb_method(blob)
+        meth = dict(sorted(meth.items())[-60:])
         st.update(day=today, at=time.time(), size=len(blob), files=names,
-                  when=time.strftime("%d %b %Y, %H:%M"))
+                  when=time.strftime("%d %b %Y, %H:%M"),
+                  method=ghb_method(blob), methods=meth)
         _write_json(ghb_state_path(), st)
         # thirty days are kept
         c, lst, _h = gh_api("GET", "/repos/%s/contents/%s" % (
@@ -23495,7 +25548,11 @@ def ghb_list():
             "message", c)}
     days = sorted((re.sub(r"\.ccb$", "", f["name"]) for f in lst
                    if f.get("name", "").endswith(".ccb")), reverse=True)
-    return {"ok": True, "days": days}
+    st = _read_json(ghb_state_path(), {})
+    meth = (st.get("methods") if isinstance(st, dict) and
+            isinstance(st.get("methods"), dict) else {})
+    return {"ok": True, "days": days,
+            "methods": {k: meth[k] for k in days if k in meth}}
 
 
 def ghb_restore(day, code):
@@ -23514,6 +25571,14 @@ def ghb_restore(day, code):
             "message", c)}
     try:
         blob = base64.b64decode(base64.b64decode(f.get("content") or ""))
+    except Exception:
+        blob = b""
+    return ghb_restore_blob(blob, code)
+
+
+def ghb_restore_blob(blob, code=None):
+    """Puts back the files of one backup file (the bytes of a .ccb)."""
+    try:
         pack = ghb_unpack(blob, code or ghb_code())
     except Exception:
         pack = None
@@ -23541,7 +25606,8 @@ def ghb_restore(day, code):
             os.replace(dest + ".tmp", dest)
         PHONE_REV["rev"] += 1000
     return {"ok": True, "files": sorted(pack.get("files") or {}),
-            "made": pack.get("made"), "aside": os.path.basename(aside)}
+            "made": pack.get("made"), "aside": os.path.basename(aside),
+            "method": ghb_method(blob)}
 
 
 def ghb_status(reveal=False):
@@ -23550,6 +25616,8 @@ def ghb_status(reveal=False):
     k = _read_json(ghb_key_path(), {})
     out = {"last": st.get("when") or "", "files": st.get("files") or [],
            "size": st.get("size") or 0, "error": GHB["error"],
+           "method": st.get("method") or "",
+           "lock": "PBKDF2-HMAC-SHA256, %s rounds" % "{:,}".format(GHB_ITER),
            "codeMade": (k or {}).get("made", "") if isinstance(k, dict) else "",
            "on": bool(cloud_read().get("on"))}
     if reveal:
@@ -23709,6 +25777,656 @@ def extra_symbols(state):
     return [sym for _name, sym in extra_names(state)]
 
 
+# ----------------------------------------------------------------------------
+# 20.24: THE NEWS BOXES, EACH ONE CHOSEN BY THE USER
+# Profile -> News boxes: 1 to 12 boxes (12 is the most the page shows well and
+# the AI can check every few minutes), each with its subject (a ready one,
+# a city or state, or anything typed or spoken - the AI turns it into a
+# search and word rules, then checks each headline), its look (a full box
+# or a one-line strip) and its place in the order. Nobody who has set
+# nothing sees any change: the five boxes as before. Headlines only in the
+# boxes; the short synopses are for the Newspaper view.
+# ----------------------------------------------------------------------------
+NBX_MAX = 12
+NBX_BUILTIN = {"mine": "Your shares", "macro": "Market & policy",
+               "global": "Global", "mover": "What is moving the market",
+               "place": "Local news (city & state from Profile)"}
+# key: (label, what it is about - for the AI, Google News search, word rule)
+NBX_TOPICS = {
+    "bizprop": ("News that affects my business and property",
+                "news that can affect a business owner and property owner in "
+                "Kolkata / West Bengal: West Bengal or Kolkata property and land "
+                "laws (land ceiling, land conversion from industrial/karkhana to "
+                "residential/bastu, land use, mutation, stamp duty, circle "
+                "rates), building rules (open space, setbacks, number of floors, "
+                "FAR, Salt Lake / Bidhannagar, KMC, NKDA, Howrah), West Bengal "
+                "government gazette notifications on land/building/industry, "
+                "tenancy and rent law, construction and demolition waste, real "
+                "estate and construction in Kolkata/Bengal, house renovation "
+                "rules, or the companies Trutex Marketing, M M Towers, Modi "
+                "Tirpal Industries, Rajasthan Industrial Corporation, Ratan "
+                "Kumar Modi HUF. NOT politics or crime that merely mentions "
+                "land or a house",
+                "", ""),
+    "realestate": ("Real estate & property law", "real estate and property in India - housing, RERA, land and property law, builders, rents, stamp duty",
+                   "real estate OR property law OR RERA OR realty India",
+                   r"real estate|propert|housing|home loan|rera|realty|apartment|\bflats?\b|\bland\b|builder|developer|\bplots?\b|\brent|stamp duty"),
+    "construction": ("Construction & building rules", "construction and building rules in India - building bye-laws, permits, floors/FAR, setbacks, cement and steel for building, infrastructure projects",
+                     "building rules OR building bye-laws OR construction OR FAR floor area ratio India",
+                     r"construct|building|bye-?law|\bfar\b|floor area|setback|\bfloors?\b|permit|sanction|cement|infra|demoli|architect"),
+    "govjobs": ("Government jobs", "government job openings and recruitment exams in India - vacancies, notifications, results, admit cards",
+                '"government jobs" OR recruitment OR vacancy OR UPSC OR SSC OR RRB OR IBPS',
+                r"recruit|vacanc|govt job|government job|sarkari|upsc|\bssc\b|\brrb\b|ibps|\bpsc\b|admit card|exam date|\bposts\b|bharti|notification"),
+    "bollywood": ("Bollywood", "Hindi films and their stars - releases, box office, trailers, OTT",
+                  "Bollywood", r"bollywood|box office|\bfilms?\b|movie|actor|actress|trailer|\bott\b|cinema|director|release|\bstar"),
+    "fashion": ("Fashion", "fashion - designers, collections, fashion weeks, style, brands",
+                "fashion India", r"fashion|designer|couture|runway|\bstyle|collection|apparel|\bwear|lakme|\bvogue|outfit|\blooks?\b"),
+    "sports": ("Sports", "sport, mainly Indian - cricket, football, hockey, tennis, badminton, Olympics",
+               "cricket OR football OR hockey OR tennis OR badminton India", r"cricket|football|\bipl\b|bcci|test match|\bodi\b|t20|hockey|tennis|badminton|olympic|fifa|\bisl\b|chess|kabaddi|\bmatch|wicket|\bcup\b|league|champion"),
+    "tech": ("Technology", "technology - AI, phones, gadgets, software, chips, internet companies",
+             "technology OR AI OR smartphone OR gadget", r"technolog|\btech\b|\bai\b|artificial intelligence|smartphone|iphone|android|gadget|software|\bchips?\b|semiconductor|laptop|\bapps?\b|internet|cyber|google|apple|microsoft|openai"),
+    "auto": ("Automobiles", "cars, bikes and electric vehicles in India - launches, prices, sales",
+             "car launch OR automobile OR EV OR two-wheeler India", r"\bcars?\b|\bsuv\b|\bevs?\b|electric vehicle|automobile|auto sales|two-wheeler|\bbikes?\b|motor|maruti|tata motors|mahindra|hyundai|vehicle|scooter"),
+    "banking": ("Banking", "banking in India - RBI, bank rules, loans, deposits, interest rates, UPI, cards",
+                "RBI OR bank OR banking OR UPI OR repo rate India", r"\bbank|\brbi\b|repo|loan|deposit|\bfd\b|interest rate|\bupi\b|credit card|debit card|nbfc|kyc"),
+    "taxes": ("Taxes & GST", "income tax, GST and other taxes in India - rules, rates, returns, deadlines, notices",
+              "income tax OR GST OR CBDT OR CBIC India", r"\btax|\bgst\b|cbdt|cbic|\bitr\b|tds|\btcs\b|assessment|refund|budget|cess|customs duty"),
+    "commodities": ("Commodities", "commodity prices - gold, silver, crude oil, metals, farm commodities",
+                    "gold price OR silver OR crude oil OR commodity OR MCX", r"gold|silver|crude|\boil\b|copper|alumin|zinc|commodit|\bmcx\b|steel|cotton|wheat|sugar|natural gas"),
+    "ipo": ("IPOs", "IPOs in India - new issues, subscription, GMP, allotment, listing",
+            "IPO India subscription OR listing OR GMP", r"\bipos?\b|listing|subscri|\bgmp\b|allotment|public issue|\bsme\b|anchor"),
+    "health": ("Health", "health and medicine - diseases, hospitals, medicines, fitness, health policy",
+               "health OR hospital OR medicine OR disease India", r"health|hospital|medic|disease|doctor|vaccine|virus|cancer|diabet|fitness|\bdrug|aiims|outbreak"),
+    "education": ("Education", "education - schools, colleges, board exams, entrance exams, results, admissions",
+                  "education OR exam OR admission OR CBSE OR NEET OR JEE", r"educat|school|college|universit|\bexams?\b|board|cbse|icse|neet|\bjee\b|admission|result|student|\bcuet\b|icai"),
+    "startups": ("Startups & business", "Indian startups and business - funding, new companies, deals",
+                 "startup funding OR startup India", r"startup|start-up|funding|raises|unicorn|venture|founder|acquire|\bipo\b|valuation"),
+    "travel": ("Travel", "travel - flights, trains, tourism, visas, holidays",
+               "travel OR flights OR tourism OR visa India", r"travel|flight|airline|airport|train|railway|touris|visa|holiday|hotel|\btrip"),
+    "weather": ("Weather", "weather in India - rain, storms, cyclones, heat and cold waves, warnings",
+                "weather OR rain OR cyclone OR IMD India", r"weather|\brain|monsoon|cyclone|storm|\bimd\b|heatwave|heat wave|cold wave|fog|flood|temperature|forecast"),
+}
+# his business and property: the place, and what about it
+BIZ_PLACE = (r"kolkata|calcutta|bengal|\bwb\b|howrah|salt ?lake|bidhannagar|new ?town|"
+             r"rajarhat|\bnkda\b|\bkmc\b|\bkmda\b|hidco|liluah|nabanna|bally|"
+             r"barrackpore|durgapur|siliguri|asansol")
+BIZ_WHAT = (r"\bland|propert|building|tenan|rent control|real ?estate|realty|"
+            r"housing|\bflats?\b|apartment|\bfloors\b|floor area|\bfar\b|setback|open space|\bplots?\b|"
+            r"bastu|karkhana|land conversion|gazette|notification|mutation|"
+            r"demoli|\bconstruction\b|builder|promoter|\brera\b|hira\b|ceiling|"
+            r"stamp duty|circle rate|lease|freehold|municipal|renovat|"
+            r"debris|c&d waste|industrial park|land bank|land use|bye-?law")
+BIZ_FIRMS = (r"trutex|m\.? ?m\.? towers|modi tirpal|rajasthan industrial "
+             r"corporation|ratan kumar modi")
+BIZ_QUERIES = [
+    '"West Bengal" (land OR "land ceiling" OR "land conversion" OR "land use") law OR rule OR bill',
+    'Kolkata (KMC OR NKDA OR Bidhannagar OR "Salt Lake" OR "New Town") building OR floors OR "open space" OR rules',
+    '"West Bengal" gazette OR notification (land OR building OR property OR industry OR tenancy)',
+    '(Kolkata OR Bengal OR Howrah) "real estate" OR realty OR housing OR construction',
+    '(Kolkata OR Bengal OR Howrah) tenancy OR "rent control" OR "construction waste" OR demolition OR "industrial land"',
+    '"Trutex Marketing" OR "M M Towers" OR "Modi Tirpal" OR "Rajasthan Industrial Corporation"',
+]
+BIZ_FEEDS = [
+    ("Times of India Kolkata", "https://timesofindia.indiatimes.com/rssfeeds/-2128830821.cms"),
+    ("The Hindu West Bengal", "https://www.thehindu.com/news/national/west-bengal/feeder/default.rss"),
+    ("Hindustan Times Kolkata", "https://www.hindustantimes.com/feeds/rss/cities/kolkata-news/rssfeed.xml"),
+    ("ET Realty", "https://realty.economictimes.indiatimes.com/rss/topstories"),
+    ("Magicbricks", "https://www.magicbricks.com/blog/feed/"),
+    ("Telegraph India", "https://news.google.com/rss/search?q=site:telegraphindia.com+Kolkata+OR+Bengal+when:2d&hl=en-IN&gl=IN&ceid=IN:en"),
+    ("Millennium Post", "https://news.google.com/rss/search?q=site:millenniumpost.in+Kolkata+OR+Bengal+when:2d&hl=en-IN&gl=IN&ceid=IN:en"),
+    ("WB government", "https://news.google.com/rss/search?q=site:wb.gov.in+OR+site:wbhidcoltd.com+OR+site:kmcgov.in+OR+%22Nabanna%22+when:7d&hl=en-IN&gl=IN&ceid=IN:en"),
+]
+NBX = {}                      # box key -> {"at", "items", "err", "busy"}
+NBX_JUDGED = {}               # (box key, title key) -> True / False
+NBX_AI = {"ok": False, "at": 0}   # did the AI answer the last check?
+NBX_LOCK = threading.Lock()
+NBX_PLANS_FILE = os.path.join(DATA_DIR, "newsbox_plans.json")
+NBX_PUSH_FILE = os.path.join(DATA_DIR, "newsbox_push.json")
+NBXPUSH = {"at": 0, "error": "", "sent": 0}
+
+
+def biz_strict(title):
+    t = (title or "").lower()
+    return bool(re.search(BIZ_FIRMS, t) or (
+        re.search(BIZ_PLACE, t) and re.search(BIZ_WHAT, t)))
+
+
+def nbx_default(admin=None):
+    """Today's five boxes; on Mayank's own (the administrator's) profile the
+    market strip is replaced by his business and property news."""
+    if admin is None:
+        try:
+            admin = bool(profile_read().get("admin"))
+        except Exception:
+            admin = False
+    return [{"subj": "mine", "design": "box"}, {"subj": "macro", "design": "box"},
+            {"subj": "global", "design": "box"},
+            {"subj": "bizprop" if admin else "mover", "design": "strip"},
+            {"subj": "place", "design": "strip"}]
+
+
+def nbx_clean(boxes):
+    out = []
+    for b in boxes if isinstance(boxes, list) else []:
+        if not isinstance(b, dict):
+            continue
+        s = str(b.get("subj") or "")
+        if s not in NBX_BUILTIN and s not in NBX_TOPICS and s not in ("custom", "city"):
+            continue
+        txt = re.sub(r"\s+", " ", str(b.get("text") or "")).strip()[:120]
+        if s in ("custom", "city") and not txt:
+            continue
+        r = {"subj": s, "design": "strip" if b.get("design") == "strip" else "box"}
+        if txt and s in ("custom", "city"):
+            r["text"] = txt
+        out.append(r)
+        if len(out) >= NBX_MAX:
+            break
+    return out
+
+
+def nbx_cfg(st=None):
+    """(boxes, chosen by the user?)"""
+    p = ((st or load_state()).get("prefs") or {})
+    got = nbx_clean(p.get("newsBoxes"))
+    return (got, True) if got else (nbx_default(), False)
+
+
+def nbx_key(b):
+    s = b["subj"]
+    return s + ((":" + b["text"].lower()) if b.get("text") else "")
+
+
+def nbx_label(b):
+    s = b["subj"]
+    if s in NBX_BUILTIN:
+        if s == "place":
+            return NEWS.get("localPlace") or "Kolkata & West Bengal"
+        return NBX_BUILTIN[s]
+    if s in NBX_TOPICS:
+        return NBX_TOPICS[s][0]
+    return b.get("text") or ""
+
+
+def nbx_plan(text):
+    """Own words into a news search and the words a matching headline holds:
+    by the AI once (kept on disk), else from the words themselves."""
+    d = _read_json(NBX_PLANS_FILE, {})
+    if not isinstance(d, dict):
+        d = {}
+    k = text.lower()
+    if isinstance(d.get(k), dict) and d[k].get("query"):
+        return d[k]
+    query, words = "", []
+    try:
+        ans, _e = ask_gemini(
+            "A reader in India wants a news box about: \"%s\". Reply with "
+            "exactly two lines and nothing else:\nQUERY: a short Google News "
+            "search in English for it (use OR between alternatives)\nWORDS: 6 "
+            "to 15 lowercase English words or short phrases that a headline "
+            "about it would contain, separated by commas" % text, timeout=20)
+    except Exception:
+        ans = None
+    for ln in (ans or "").splitlines():
+        m = re.match(r"\W*(QUERY|WORDS)\W*:\s*(.+)", ln.strip(), re.I)
+        if m and m.group(1).upper() == "QUERY":
+            query = m.group(2).strip()[:150]
+            if query.count('"') % 2:
+                query = query.replace('"', "")
+        elif m:
+            words = [w.strip().lower() for w in m.group(2).split(",")
+                     if 2 < len(w.strip()) < 40][:15]
+    stop = {"the", "and", "news", "about", "for", "with", "from", "india",
+            "latest", "all", "any", "that", "this", "only", "want", "me", "my"}
+    if not words:
+        words = [w for w in re.findall(r"[A-Za-z][A-Za-z-]{2,}", text.lower())
+                 if w not in stop][:10]
+    out = {"query": query or text, "words": words, "ai": bool(ans)}
+    if ans:
+        d[k] = out
+        if len(d) > 200:
+            d = dict(list(d.items())[-150:])
+        _write_json(NBX_PLANS_FILE, d)
+    return out
+
+
+def nbx_gnews(query, budget, days=2):
+    url = ("https://news.google.com/rss/search?q=" +
+           urllib.parse.quote(query + " when:%dd" % days) +
+           "&hl=en-IN&gl=IN&ceid=IN:en")
+    feed = []
+    for _try in range(2):                 # Google is "busy" now and then
+        try:
+            feed = read_feed(url, timeout=9)
+            break
+        except Exception:
+            time.sleep(2)
+    out = []
+    for x in dated_items(feed or [], 24 * days, budget):
+        # Google News writes "Headline - Paper": the paper is the source
+        m = re.match(r"^(.*\S)\s+-\s+([^-]{2,60})$", x["title"])
+        t, paper = (m.group(1), m.group(2).strip()) if m else (x["title"], "Google News")
+        out.append({"title": t, "link": x["link"], "source": paper,
+                    "pub": x.get("pub", ""), "age": x.get("age"),
+                    "dateNote": x.get("dateNote", "")})
+    return out
+
+
+def nbx_judge(key, about, cands):
+    """The AI keeps only what is really and mainly about the box's subject.
+    A headline it could not look at stays on the word rule."""
+    todo_all = [c for c in cands if (key, title_key(c["title"])) not in NBX_JUDGED][:80]
+    for part in range(0, len(todo_all), 40):
+        nbx_judge_part(key, about, todo_all[part:part + 40])
+    out = []
+    for c in cands:
+        v = NBX_JUDGED.get((key, title_key(c["title"])))
+        if v is False:
+            continue
+        if v is None and (c.get("_weak") or NBX_AI["ok"]):
+            continue                      # only the AI's yes, or with no AI the strict rule
+        c.pop("_weak", None)
+        out.append(c)
+    return out
+
+
+def nbx_judge_part(key, about, todo):
+    if todo:
+        try:
+            ans, _e = ask_gemini(
+                "A news box is about: %s.\nFor each numbered headline answer "
+                "YES if it is really and mainly about that, else NO (a passing "
+                "mention, advertising, offers, horoscopes, score pages or "
+                "another subject). One line per headline, exactly as "
+                "number|YES or number|NO, nothing else.\n\n%s" % (about, "\n".join(
+                    "%d. %s" % (n + 1, c["title"]) for n, c in enumerate(todo))),
+                timeout=25)
+        except Exception:
+            ans = None
+        if ans:
+            got = {}
+            for ln in ans.splitlines():
+                m = re.match(r"\W*(\d+)\W*\|\W*(YES|NO)", ln.strip(), re.I)
+                if m:
+                    got[int(m.group(1))] = m.group(2).upper() == "YES"
+            for n, c in enumerate(todo):
+                if n + 1 in got:
+                    NBX_JUDGED[(key, title_key(c["title"]))] = got[n + 1]
+            NBX_AI["ok"], NBX_AI["at"] = bool(got), time.time()
+            if len(NBX_JUDGED) > 6000:
+                for k in list(NBX_JUDGED)[:2000]:
+                    NBX_JUDGED.pop(k, None)
+        else:
+            NBX_AI["ok"], NBX_AI["at"] = False, time.time()
+
+
+def nbx_fetch(b):
+    """One box's headlines (not the five built-in ones, which are the
+    dashboard's own lists)."""
+    key, s = nbx_key(b), b["subj"]
+    budget = [8]
+    cands = []
+    if s == "bizprop":
+        pool = []
+        for q in BIZ_QUERIES:
+            pool += nbx_gnews(q, budget, 3)
+        for src, url in BIZ_FEEDS:
+            try:
+                feed = read_feed(url, timeout=9)
+            except Exception:
+                continue
+            for x in dated_items(feed, 72, budget):
+                m = re.match(r"^(.*\S)\s+-\s+([^-]{2,60})$", x["title"]) \
+                    if "news.google." in url else None
+                pool.append({"title": m.group(1) if m else x["title"],
+                             "link": x["link"],
+                             "source": m.group(2).strip() if m else src,
+                             "pub": x.get("pub", ""), "age": x.get("age"),
+                             "dateNote": x.get("dateNote", "")})
+        pool += [dict(x) for x in (NEWS.get("local") or [])]
+        for c in pool:
+            t = (c.get("title") or "").lower()
+            if re.search(BIZ_FIRMS, t) or (re.search(BIZ_PLACE, t) and re.search(BIZ_WHAT, t)):
+                cands.append(c)
+            elif re.search(BIZ_WHAT, t) and (c.get("local") or re.search(
+                    BIZ_PLACE, (c.get("link") or "").lower() + " " + (c.get("source") or "").lower())):
+                c["_weak"] = True         # a Bengal paper: the AI decides
+                cands.append(c)
+        about = NBX_TOPICS[s][1]
+    else:
+        if s in NBX_TOPICS:
+            _l, about, q, rx = NBX_TOPICS[s]
+        elif s == "city":
+            about = ("local news of %s (India): its government, civic matters, "
+                     "infrastructure, property, local events, crime, weather - NOT "
+                     "sports results or celebrity sightings that only name the "
+                     "place" % b["text"])
+            q = '"%s"' % b["text"]
+            rx = re.escape(b["text"].split(",")[0].strip().lower())
+        else:
+            plan = nbx_plan(b["text"])
+            about = "news about: %s (for a reader in India; the place, people and subject named must match)" % b["text"]
+            q = plan["query"]
+            rx = "|".join(re.escape(w) for w in plan["words"]) or re.escape(b["text"])
+        got = nbx_gnews(q, budget, 2)
+        if len(got) < 3:
+            # a narrow subject: the last seven days, each story with its date
+            got = nbx_gnews(q, budget, 7)
+        if s == "custom":
+            # with no AI to look at them, a headline must hold every word typed
+            stop = {"the", "and", "for", "with", "from", "about", "news", "new", "all",
+                    "any", "that", "this", "only", "want", "my", "of", "in", "on"}
+            need = [w for w in re.findall(r"[a-z][a-z-]{2,}", b["text"].lower()) if w not in stop][:6]
+            rx = "".join(r"(?=.*\b%s)" % re.escape(w) for w in need) or rx
+        for c in got:
+            if re.search(rx, c["title"], re.I):
+                cands.append(c)
+            else:
+                c["_weak"] = True
+                cands.append(c)
+    seen, uniq = set(), []
+    for c in sorted(cands, key=lambda x: (x.get("age") is None, x.get("age") or 0)):
+        k = title_key(c["title"])
+        if k in seen or (c.get("age") is not None and c["age"] > 24 * 7.5):
+            continue
+        seen.add(k)
+        uniq.append(c)
+    items = nbx_judge(key, about, uniq[:80])
+    out = [{"title": c["title"], "link": c["link"], "source": c.get("source", ""),
+            "age": c.get("age"), "dateNote": c.get("dateNote", ""),
+            "desc": re.sub(r"<[^>]+>", " ", c.get("desc") or "")[:300]}
+           for c in items[:30]]
+    NBX[key] = {"at": time.time(), "items": out, "err": "" if out else
+                ("nothing found" if uniq else "no headlines came in"), "busy": False}
+    return out
+
+
+def nbx_refresh(boxes, force=False):
+    for b in boxes:
+        if b["subj"] in NBX_BUILTIN:
+            continue
+        k = nbx_key(b)
+        c = NBX.get(k) or {}
+        if c.get("busy") or (not force and time.time() - c.get("at", 0) < 600):
+            continue
+        with NBX_LOCK:
+            NBX.setdefault(k, {"at": 0, "items": [], "err": ""})["busy"] = True
+        try:
+            nbx_fetch(b)
+        except Exception as e:
+            NBX[k] = {"at": time.time(), "items": (c.get("items") or []),
+                      "err": str(e)[:80], "busy": False}
+
+
+def nbx_builtin(s, st):
+    def short(x):
+        return {"title": x.get("title") or x.get("text") or "", "link": x.get("link", ""),
+                "source": x.get("source", ""), "age": x.get("age"),
+                "dateNote": x.get("dateNote", ""), "symbols": x.get("symbols") or [],
+                "theme": x.get("theme", "")}
+    if s in ("mine", "macro"):
+        syms = list(dict.fromkeys((st.get("watchlist") or []) + extra_symbols(st)))
+        mine, macro = split_news(syms)
+        return [short(x) for x in (mine if s == "mine" else macro)]
+    if s == "global":
+        return [short(x) for x in NEWS.get("global") or []]
+    if s == "place":
+        return [short(x) for x in NEWS.get("local") or []]
+    try:
+        return [short(x) for x in market_mover().get("drivers") or []]
+    except Exception:
+        return []
+
+
+def nbx_biz_on(boxes):
+    return any(b["subj"] == "bizprop" for b in boxes)
+
+
+def nbx_mark(items, on):
+    """His business and property news stands out wherever it shows."""
+    if not on:
+        return items
+    for it in items:
+        v = NBX_JUDGED.get(("bizprop", title_key(it.get("title"))))
+        # the AI's yes; the strict word rule only while the AI is not answering
+        if v is True or (v is None and not NBX_AI["ok"] and biz_strict(it.get("title"))):
+            it["hl"] = True
+    return items
+
+
+def nbx_all(short=False):
+    """Every box, in the user's order, with its headlines."""
+    st = load_state()
+    boxes, chosen = nbx_cfg(st)
+    biz = nbx_biz_on(boxes)
+    out, todo = [], False
+    for b in boxes:
+        s, k = b["subj"], nbx_key(b)
+        if s in NBX_BUILTIN:
+            items, err = nbx_builtin(s, st), NEWS.get("error", "")
+            ready = ("local" in NEWS) if s == "place" else NEWS.get("at", 0) > 0
+        else:
+            c = NBX.get(k) or {}
+            items, ready, err = [dict(x) for x in c.get("items") or []], c.get("at", 0) > 0, c.get("err", "")
+            if time.time() - c.get("at", 0) > 600 and not c.get("busy"):
+                todo = True
+        if short:
+            items = items[:25]
+        out.append({"key": k, "subj": s, "design": b["design"], "text": b.get("text", ""),
+                    "label": nbx_label(b), "items": nbx_mark(items, biz),
+                    "ready": ready, "error": err})
+    if todo:
+        threading.Thread(target=nbx_refresh, args=(boxes,), daemon=True).start()
+    return {"boxes": out, "chosen": chosen, "max": NBX_MAX,
+            "subjects": [[k, v] for k, v in NBX_BUILTIN.items()] +
+                        [[k, v[0]] for k, v in NBX_TOPICS.items()],
+            "default": nbx_default()}
+
+
+def nbx_save(boxes):
+    """From the phone (the dashboard saves it with the rest of its state)."""
+    clean = nbx_clean(boxes)
+    with NOTE_LOCK:
+        st = load_state()
+        p = st.setdefault("prefs", {})
+        if clean:
+            p["newsBoxes"] = clean
+        else:
+            p.pop("newsBoxes", None)
+        save_state(st)
+    threading.Thread(target=nbx_refresh, args=(nbx_cfg()[0],), daemon=True).start()
+    return {"ok": True, "boxes": clean or nbx_default()}
+
+
+def nbx_push_check():
+    """His business and property news goes to the phone as it comes in."""
+    st = load_state()
+    if (st.get("prefs") or {}).get("newsPush") is False:
+        return 0
+    boxes, _c = nbx_cfg(st)
+    if not nbx_biz_on(boxes):
+        return 0
+    topic = news_topic(profile_read())
+    if not topic:
+        return 0
+    d = _read_json(NBX_PUSH_FILE, {})
+    if not isinstance(d, dict):
+        d = {}
+    now = time.time()
+    sent = dict((k, t) for k, t in (d.get("sent") or {}).items()
+                if isinstance(t, (int, float)) and now - t < 4 * 86400)
+    pool = list((NBX.get("bizprop") or {}).get("items") or []) + \
+        [dict(x) for x in NEWS.get("local") or []]
+    new = []
+    for it in nbx_mark(pool, True):
+        k = title_key(it["title"])
+        if not it.get("hl") or k in sent or it.get("age") is None or it["age"] > 12:
+            continue
+        new.append(it)
+        sent[k] = now
+    if not new or not (7 <= time.localtime().tm_hour < 22):
+        return 0
+    body = "\n\n".join("%s (%s)" % (x["title"], x.get("source", "")) for x in new[:8])
+    if len(new) > 8:
+        body += "\n\n+ %d more on the dashboard" % (len(new) - 8)
+    ok, err = ntfy_send(topic, "Business & property news" + (
+        ": %d new" % len(new) if len(new) > 1 else ""), body, tags="house",
+        click=(new[0].get("link") if len(new) == 1 and safe_link(new[0].get("link")) else None))
+    if ok:
+        d["sent"] = dict(sorted(sent.items(), key=lambda x: x[1])[-1500:])
+        _write_json(NBX_PUSH_FILE, d)
+        NBXPUSH["sent"] += len(new)
+    else:
+        NBXPUSH["error"] = str(err)[:80]
+    return len(new) if ok else 0
+
+
+def safe_link(u):
+    return isinstance(u, str) and re.match(r"^https?://", u or "") is not None
+
+
+def nbx_watcher():
+    time.sleep(40)
+    while STATS["running"]:
+        try:
+            nbx_refresh(nbx_cfg()[0])
+        except Exception as e:
+            NBXPUSH["error"] = str(e)[:80]
+        if time.time() - NBXPUSH["at"] > 600:
+            NBXPUSH["at"] = time.time()
+            try:
+                nbx_push_check()
+            except Exception as e:
+                NBXPUSH["error"] = str(e)[:80]
+        time.sleep(60)
+
+
+# ---- 20.24: THE NEWSPAPER - a short synopsis of each story, written by the
+# AI only from the article itself (or, when it cannot be read, from the
+# headline and the feed's own description, and marked so). Kept per article.
+SYN_FILE = os.path.join(DATA_DIR, "newspaper_synopses.json")
+SYN = {"loaded": False, "lock": threading.Lock(), "why": ""}
+SYN_STORE = {}
+
+
+def syn_store():
+    if not SYN["loaded"]:
+        SYN["loaded"] = True
+        d = _read_json(SYN_FILE, {})
+        if isinstance(d, dict):
+            SYN_STORE.update(d)
+    return SYN_STORE
+
+
+def syn_article(link):
+    """(article text, picture) - empty when the page cannot be read."""
+    if not safe_link(link) or "news.google.com" in link:
+        return "", ""
+    try:
+        raw = urllib.request.urlopen(urllib.request.Request(
+            link, headers={"User-Agent": UA, "Accept-Language": "en-IN,en"}),
+            timeout=8).read(700000)
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
+        html = raw.decode("utf-8", "replace")
+    except Exception:
+        return "", ""
+    img = ""
+    m = re.search(r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]*>', html, re.I)
+    if m:
+        c = re.search(r'content=["\']([^"\']+)', m.group(0), re.I)
+        if c and re.match(r"^https?://", c.group(1).strip()):
+            img = c.group(1).strip().replace("&amp;", "&")[:500]
+    body = re.sub(r"(?is)<(script|style|noscript|figure|aside|nav|footer|header)\b.*?</\1>", " ", html)
+    paras = []
+    for p in re.findall(r"(?is)<p\b[^>]*>(.*?)</p>", body):
+        t = re.sub(r"\s+", " ", unescape_html(re.sub(r"<[^>]+>", " ", p))).strip()
+        if len(t) > 60 and not re.search(r"cookie|subscribe|sign up|newsletter|all rights reserved|download the app", t, re.I):
+            paras.append(t)
+        if sum(len(x) for x in paras) > 3500:
+            break
+    text = " ".join(paras)[:3500]
+    return (text if len(text) > 350 else ""), img
+
+
+def unescape_html(s):
+    try:
+        import html as _h
+        return _h.unescape(s)
+    except Exception:
+        return s
+
+
+def synopses(items):
+    """[{link, title, desc}] -> [{link, text, basis, image}]; at most 8 new
+    ones are written per call, the rest come back on the next."""
+    store = syn_store()
+    out, todo = [], []
+    for it in (items if isinstance(items, list) else [])[:40]:
+        if not isinstance(it, dict):
+            continue
+        link = str(it.get("link") or "")[:600]
+        title = re.sub(r"\s+", " ", str(it.get("title") or "")).strip()[:300]
+        if not title:
+            continue
+        k = link or title
+        got = store.get(k)
+        if isinstance(got, dict) and got.get("text"):
+            out.append(dict(got, link=link, title=title))
+        elif len(todo) < 8:
+            todo.append({"k": k, "link": link, "title": title,
+                         "desc": re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(it.get("desc") or ""))).strip()[:400]})
+        else:
+            out.append({"link": link, "title": title, "text": "", "basis": "later"})
+    if todo:
+        import concurrent.futures as _cf
+        with _cf.ThreadPoolExecutor(max_workers=6) as ex:
+            res = list(ex.map(lambda t: syn_article(t["link"]), todo))
+        for t, (text, img) in zip(todo, res):
+            t["text"], t["img"] = text, img
+            # a description that only repeats the headline is no help
+            if t["desc"] and title_key(t["desc"]) == title_key(t["title"]):
+                t["desc"] = ""
+        q = ("Write a short news synopsis (Inshorts style) for each numbered "
+             "item: 2 or 3 plain sentences, at most 55 words, in English. Use "
+             "ONLY the facts in the item's own text - never add a name, number, "
+             "date or claim that is not there. When an item has only a "
+             "headline, write one sentence that says only what the headline "
+             "says. Answer one line per item, exactly as number|synopsis, "
+             "nothing else.\n\n")
+        for n, t in enumerate(todo):
+            q += "%d. HEADLINE: %s\n%s\n\n" % (
+                n + 1, t["title"], ("ARTICLE: " + t["text"]) if t["text"]
+                else ("DESCRIPTION: " + t["desc"]) if t["desc"] else "(headline only)")
+        try:
+            ans, why = ask_gemini(q, timeout=40)
+        except Exception as e:
+            ans, why = None, str(e)
+        if not ans:
+            SYN["why"] = str(why or "no answer")[:200]
+        got = {}
+        for ln in (ans or "").splitlines():
+            m = re.match(r"\W*(\d+)\W*\|\s*(.+)", ln.strip())
+            if m:
+                got[int(m.group(1))] = re.sub(r"\s+", " ", m.group(2)).strip()[:420]
+        with SYN["lock"]:
+            for n, t in enumerate(todo):
+                text = got.get(n + 1, "")
+                rec = {"text": text, "basis": "article" if t["text"] else "headline",
+                       "image": t["img"], "t": time.time()}
+                if text:
+                    store[t["k"]] = rec
+                out.append(dict(rec, link=t["link"], title=t["title"],
+                                basis=rec["basis"] if text else "none"))
+            if len(store) > 2500:
+                for k in sorted(store, key=lambda x: store[x].get("t", 0))[:800]:
+                    store.pop(k, None)
+            _write_json(SYN_FILE, store)
+    return {"ok": True, "items": out, "ai": bool(GEMINI.get("key")),
+            "aiError": SYN.get("why", "") if todo and not any(
+                o.get("text") for o in out) else ""}
+
+
 def split_news(watchlist):
     mine, macro = [], []
     words = {}
@@ -23761,6 +26479,93 @@ def record_series(sym, icp, notes):
 
 CACHE, CACHE_LOCK = {}, threading.Lock()
 RECENT_FAILS = []          # (when, symbol, message) - last few minutes only
+
+
+# 20.24: THE PROGRAM STOPS BY ITSELF when no dashboard page is open on this
+# computer: two minutes after the last one said goodbye (closed), or 15
+# minutes after the last beat from a page that vanished without one (the
+# browser quit hard). A page the browser froze in the background still
+# counts as open. Sleep never counts: after the Mac wakes, the pages have
+# two minutes to beat again. The phone does not keep it running.
+PAGES = {"tabs": {}, "lock": threading.Lock(), "stopAfter": 120,
+         "lostAfter": 900, "stopping": False}
+
+
+def page_beat(tab, how="", n=0):
+    tab = re.sub(r"[^A-Za-z0-9_-]", "", str(tab or ""))[:40]
+    if not tab:
+        return {"ok": False}
+    try:
+        n = int(n or 0)
+    except ValueError:
+        n = 0
+    with PAGES["lock"]:
+        old = PAGES["tabs"].get(tab)
+        if old and n and n <= old.get("n", 0):
+            pass            # an older beat arriving late (after the goodbye)
+        elif how == "bye":
+            PAGES["tabs"][tab] = {"at": time.time(), "bye": True, "n": n}
+        else:
+            PAGES["tabs"][tab] = {"at": time.time(), "bye": False, "n": n,
+                                  "frozen": how == "freeze"}
+        n = sum(1 for t in PAGES["tabs"].values() if not t.get("bye"))
+    return {"ok": True, "open": n}
+
+
+def page_watch():
+    seen_any, tick = False, time.time()
+    quiet_since = None
+    while STATS["running"]:
+        time.sleep(5)
+        now = time.time()
+        if now - tick > 60:              # the Mac slept: start counting again
+            with PAGES["lock"]:
+                for t in PAGES["tabs"].values():
+                    t["at"] = max(t["at"], now)
+        tick = now
+        with PAGES["lock"]:
+            tabs = dict(PAGES["tabs"])
+            # forget long-gone pages
+            for k, t in tabs.items():
+                if now - t["at"] > 86400:
+                    PAGES["tabs"].pop(k, None)
+        if not tabs:
+            continue
+        seen_any = True
+        live = [t for t in tabs.values() if not t.get("bye") and (
+            now - t["at"] < (43200 if t.get("frozen") else
+                             PAGES["lostAfter"]))]
+        if live:
+            quiet_since = None
+            continue
+        last = max(t["at"] for t in tabs.values())
+        if not all(t.get("bye") for t in tabs.values()):
+            last = max(last, now - PAGES["stopAfter"])   # timed out just now
+        quiet_since = quiet_since or last
+        if seen_any and now - quiet_since >= PAGES["stopAfter"]:
+            page_stop()
+            return
+
+
+def page_stop():
+    """Saves nothing new (every change is saved as it is made), asks GitHub
+    for a run so the phone's laptop-off copy is fresh, then ends."""
+    PAGES["stopping"] = True
+    log_line = "%s stopped by itself: no dashboard page open for %d s\n" % (
+        time.strftime("%Y-%m-%d %H:%M:%S"), PAGES["stopAfter"])
+    try:
+        with open(os.path.join(DATA_DIR, "stops.log"), "a") as f:
+            f.write(log_line)
+    except OSError:
+        pass
+    try:
+        cloud_kick(force=True)
+    except Exception:
+        pass
+    print("  " + log_line.strip(), flush=True)
+    STATS["running"] = False
+    time.sleep(1.0)
+    os._exit(0)
 
 
 def recent_fail_count():
@@ -23948,6 +26753,17 @@ class Handler(BaseHTTPRequestHandler):
         self._spid = None
         if auth_route(self, self.command, path):
             return False
+        if path == "/api/beat":
+            # 20.24: a dashboard page on this computer is (still) open
+            qs0 = urllib.parse.parse_qs(urllib.parse.urlparse(
+                self.path).query)
+            if device_is_phone_port(self):
+                self._send(200, {"ok": False})
+            else:
+                self._send(200, page_beat(qs0.get("tab", [""])[0],
+                                          qs0.get("how", [""])[0],
+                                          qs0.get("n", ["0"])[0]))
+            return False
         if path.startswith("/api/") and path != "/api/ping" and \
                 locked_for(self):
             self._send(401, {"locked": True})
@@ -24008,6 +26824,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, html, "text/html")
             return
 
+        if path == "/cc-sw.js":
+            self._send(200, PUSH_SW_PAGE, "text/javascript")
+            return
+
         if path in ("/vendor/icon-64.png", "/vendor/icon-180.png",
                     "/vendor/icon-512.png"):
             try:
@@ -24018,7 +26838,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path in ("/chart.js", "/voice.js", "/accounts.js", "/messages.js",
-                    "/portfolio.js", "/lang.js", "/taxes.js", "/tools.js",
+                    "/portfolio.js", "/lang.js", "/taxes.js", "/tools.js", "/newspaper.js",
                     "/vendor/lightweight-charts.js"):
             # the full chart (20.12): its own script, and TradingView's free
             # chart library (Apache 2.0 licence, kept beside it in vendor/)
@@ -24037,7 +26857,6 @@ class Handler(BaseHTTPRequestHandler):
             st = load_state()
             saved = tidy_app_path(st.get("kiteApp") or st.get("kitePath") or "")
             if saved:
-                import subprocess
                 try:
                     if saved.startswith("http"):
                         cmd = ["open", "-a", "Google Chrome", saved]
@@ -24357,6 +27176,10 @@ class Handler(BaseHTTPRequestHandler):
                                       if t > now),
                 "busyNow": sorted(m for m, t in GEM_BUSY.items() if t > now),
                 "lastAnsweredBy": GEM_LAST["src"],
+                "lastName": AI_LAST["name"], "lastAt": time.strftime(
+                    "%d %b %H:%M", time.localtime(AI_LAST["at"]))
+                if AI_LAST["at"] else "",
+                "services": ai_status(),
                 "backup": ollama_status()})
             return
 
@@ -24442,6 +27265,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True, "channels": TV_CHANNELS})
             return
 
+        if path == "/market.js":
+            # 20.24: the Market box, the index box, the FII / DII column
+            try:
+                with open(os.path.join(HERE, "market.js"), "rb") as f:
+                    self._send(200, f.read(), "text/javascript")
+            except Exception:
+                self._send(404, "// /market.js is missing", "text/javascript")
+            return
+
+        if path == "/api/instq":
+            syms = [re.sub(r"[^A-Z0-9&_-]", "", x.upper())[:20] for x in
+                    qs.get("s", [""])[0].split(",")][:400]
+            self._send(200, instq_get([x for x in syms if x]))
+            return
+
+        if path == "/api/shareinsight":
+            # 20.24: everything advanced for one share (chart, company box)
+            self._send(200, share_insight(qs.get("sym", [""])[0]))
+            return
+
         if path == "/api/market":
             # 20.19: the Market box, one source at a time
             fn = MKT_KINDS.get(qs.get("what", [""])[0])
@@ -24493,7 +27336,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/indexbox":
-            self._send(200, index_info(qs.get("name", [""])[0]))
+            self._send(200, index_box(qs.get("name", [""])[0]))
             return
 
         if path == "/api/fno/cols":
@@ -24577,6 +27420,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, body, ct)
             return
 
+        if path == "/api/geminilog" and qs.get("view"):
+            # 20.24: the log itself, newest first, to read in the dashboard
+            self._send(200, gemini_log_rows(qs.get("q", [""])[0]))
+            return
         if path == "/api/geminilog":
             # 20.14: the administrator opens his Gemini log (Numbers/Excel)
             lp = os.path.join(os.path.dirname(HERE), "Gemini log.csv")
@@ -24609,6 +27456,14 @@ class Handler(BaseHTTPRequestHandler):
                              "global": NEWS["global"],
                              "total": len(NEWS["items"]),
                              "ready": NEWS["at"] > 0, "error": NEWS["error"]})
+            return
+
+        if path == "/api/newsboxes":
+            # 20.24: every news box, in the user's order, with its headlines
+            if qs.get("refresh"):
+                threading.Thread(target=nbx_refresh, args=(nbx_cfg()[0], True),
+                                 daemon=True).start()
+            self._send(200, nbx_all())
             return
 
         if path == "/api/newssearch":
@@ -24722,14 +27577,34 @@ class Handler(BaseHTTPRequestHandler):
                     last = (cs.get("runs") or [{}])[0]
                     h = time.localtime().tm_hour
                     stalled = cloud_stalled()
-                    chk("Phone news (GitHub)", not cs.get("error") and not
-                        stalled and (last.get("result") in ("success", "") or
-                                     not 8 <= h < 22),
+                    # 20.24: a gap in GitHub's runs is covered while this
+                    # Mac runs (it sends the news itself and asks GitHub
+                    # for a run) - said plainly, not a failure. A failed
+                    # run, a GitHub error, or a gap nobody covers fails
+                    covered = (load_state().get("prefs") or {}).get(
+                        "newsPush") is not False and bool(news_topic(
+                            profile_read()))
+                    chk("Phone news (GitHub)", not cs.get("error") and
+                        (not stalled or covered) and
+                        (last.get("result") in ("success", "cancelled", "")
+                         or not 8 <= h < 22),
                         "last run %s %s" % (last.get("at", "none"),
                                             last.get("result", "")) +
                         (" - " + cs["error"] if cs.get("error") else "") +
-                        (" - GitHub has not run for 2 hours: this Mac is "
-                         "sending the news meanwhile" if stalled else ""))
+                        ((" - GitHub ran it %d times today (it holds back "
+                          "scheduled runs); this Mac sends the news "
+                          "meanwhile%s" % (CLOUD_RUNS.get("today", 0),
+                                           ", and asked GitHub for a run at "
+                                           + CLOUD_KICK["when"] if
+                                           CLOUD_KICK["ok"] else
+                                           " (asking GitHub for a run did "
+                                           "not work: %s)" % (
+                                               CLOUD_KICK["error"] or
+                                               "not tried yet")))
+                         if stalled and covered else
+                         " - GitHub has not run for 2 hours and this Mac is "
+                         "NOT sending the news (phone news is off in "
+                         "Profile)" if stalled else ""))
                 except Exception as e:
                     chk("Phone news (GitHub)", False, str(e)[:80])
             try:
@@ -24923,7 +27798,8 @@ class Handler(BaseHTTPRequestHandler):
             t0 = time.time()
             txt, why = ask_gemini("Reply with the single word OK.", "")
             self._send(200, {"ok": bool(txt), "by": GEM_LAST["src"] if txt
-                             else "", "error": why,
+                             else "", "name": AI_LAST["name"] if txt else "",
+                             "error": why,
                              "sec": round(time.time() - t0, 1)})
             return
 
@@ -24939,9 +27815,17 @@ class Handler(BaseHTTPRequestHandler):
                     headers={"User-Agent": UA}), timeout=15).read()
                 j = json.loads(raw.decode("utf-8", "replace"))
                 age = (time.time() - (j.get("ts") or 0)) / 60
+                # 20.24: an old copy while this Mac runs is not yet a fault
+                # (the phone reads the Mac); GitHub is asked for a run, so a
+                # fresh copy is there when the laptop goes off
+                coming = age >= 120 and cloud_kick()
                 self._send(200, {"ok": True, "ageMin": round(age),
                                  "prices": len(j.get("px") or {}),
-                                 "indices": len(j.get("idx") or [])})
+                                 "indices": len(j.get("idx") or []),
+                                 "coming": bool(coming),
+                                 "askedAt": CLOUD_KICK["when"],
+                                 "kickError": CLOUD_KICK["error"],
+                                 "runsToday": CLOUD_RUNS.get("today", 0)})
             except Exception as e:
                 self._send(200, {"ok": False, "error": str(e)[:80]})
             return
@@ -25084,6 +27968,12 @@ class Handler(BaseHTTPRequestHandler):
             # the dashboard asks when it opens; after 7 in the morning the
             # day's picks are made once, READ AGAIN makes them afresh
             run = qs.get("run", [""])[0]
+            # 20.24: "Scan again" - only the opportunities, made afresh
+            if qs.get("opp", [""])[0] == "1" and \
+                    self.headers.get("X-CAS") == "1":
+                threading.Thread(target=picks_opp_refresh,
+                                 daemon=True).start()
+                time.sleep(0.2)
             if self.headers.get("X-CAS") == "1" and run in ("1", "auto") \
                     and not PICKS["running"] and (
                         run == "1" or time.localtime().tm_hour >= 7):
@@ -25129,7 +28019,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/ticker":
-            self._send(200, {"rows": TICKER["rows"], "error": TICKER["error"],
+            self._send(200, {"rows": [index_mark(r) for r in
+                                      TICKER["rows"]],
+                             "error": TICKER["error"],
                              "lastOk": TICKER.get("lastOk", ""),
                              "fails": TICKER.get("fails", 0),
                              "version": VERSION,
@@ -25276,6 +28168,8 @@ class Handler(BaseHTTPRequestHandler):
                 "covered": len([s for s in syms if s.upper() in BULK_SEEN]),
                 "staleActive": max(12.0, STATS["activePass"] * 2.5 + 6),
                 "staleBackground": max(180.0, len(syms) * GAP_SWEEP * 2.0),
+                "closeAt": eq_close_at()[0], "closeAt2": eq_close_at()[1],
+                "closeDay": eq_close_at()[2],
                 "casOn": STATS["casOn"],
                 "notInCas": out_cas or [],
                 "lastError": (STATS["lastError"]
@@ -25308,7 +28202,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._gate(urllib.parse.urlparse(self.path).path):
             return
         ppath = urllib.parse.urlparse(self.path).path
-        if ppath in ("/api/m/note", "/api/m/outlist", "/api/m/eod"):
+        if ppath in ("/api/m/note", "/api/m/outlist", "/api/m/eod",
+                     "/api/m/webpush"):
             try:
                 n = max(0, int(self.headers.get("Content-Length", 0) or 0))
                 data = json.loads(self.rfile.read(min(n, 20000))
@@ -25397,16 +28292,33 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(200, {"ok": False, "error": str(e)[:200]})
             return
-        if urllib.parse.urlparse(self.path).path == "/api/quit":
-            # 20.23: the app that has no window stops from here
-            self._send(200, {"ok": True})
-            threading.Thread(target=lambda: (time.sleep(1.0), os._exit(0)), daemon=True).start()
+        if urllib.parse.urlparse(self.path).path == "/api/aikeys":
+            # 20.24: a backup AI service's key (Profile -> Backup AI)
+            try:
+                if self.headers.get("X-CAS") != "1":
+                    raise ValueError("only from the dashboard")
+                n = max(0, int(self.headers.get("Content-Length", 0) or 0))
+                payload = json.loads(self.rfile.read(min(n, 4000)).decode(
+                    "utf-8") or "{}")
+                self._send(200, aik_save(str(payload.get("id") or ""),
+                                         payload.get("key")))
+            except Exception as e:
+                self._send(200, {"ok": False, "error": str(e)[:200]})
             return
         if urllib.parse.urlparse(self.path).path == "/api/backtest":
             try:
                 n = max(0, int(self.headers.get("Content-Length", 0) or 0))
                 payload = json.loads(self.rfile.read(min(n, 20000)).decode("utf-8") or "{}")
                 self._send(200, backtest(payload if isinstance(payload, dict) else {}))
+            except Exception as e:
+                self._send(200, {"ok": False, "error": str(e)[:200]})
+            return
+        if urllib.parse.urlparse(self.path).path == "/api/synopsis":
+            # 20.24: the newspaper's short synopses (cached per article)
+            try:
+                n = max(0, int(self.headers.get("Content-Length", 0) or 0))
+                payload = json.loads(self.rfile.read(min(n, 120000)).decode("utf-8") or "{}")
+                self._send(200, synopses((payload or {}).get("items") if isinstance(payload, dict) else []))
             except Exception as e:
                 self._send(200, {"ok": False, "error": str(e)[:200]})
             return
@@ -26024,6 +28936,21 @@ def eod_on_exit():
         eod_take(now.date())
 
 
+def eq_close_at():
+    """20.24: (when the latest closing prices were final - F&O shares, after
+    the closing auction; the rest, after 3:30 - and that day, in words)."""
+    now = datetime.datetime.now()
+    d = now.date()
+    t = cas_times(d)
+    if not (is_trading_day(d) and now.hour * 60 + now.minute >=
+            t["shut"] + 1):
+        d = prior_trading_day(d)
+        t = cas_times(d)
+    base = datetime.datetime.combine(d, datetime.time(0, 0)).timestamp()
+    return (base + (t["shut"] + 1) * 60, base + (t["ctsEnd"] + 1) * 60,
+            "%s %d %s" % (d.strftime("%a"), d.day, d.strftime("%b")))
+
+
 def prior_trading_day(today):
     d = today
     for _ in range(12):
@@ -26268,7 +29195,8 @@ def admin_write(a):
             pass
 
 
-def ntfy_send(topic, title, message, priority=None, tags=None, click=None):
+def ntfy_send(topic, title, message, priority=None, tags=None, click=None,
+              push=True):
     if not topic:
         return False, "no channel"
     h = {"Title": title.encode("ascii", "replace").decode("ascii"),
@@ -26284,6 +29212,8 @@ def ntfy_send(topic, title, message, priority=None, tags=None, click=None):
                                      headers=h, method="POST")
         with urllib.request.urlopen(req, timeout=15) as r:
             r.read()
+        if push:
+            wp_fanout(topic)       # 20.24: and to the devices with no app
         return True, ""
     except urllib.error.HTTPError as e:
         try:
@@ -26293,6 +29223,333 @@ def ntfy_send(topic, title, message, priority=None, tags=None, click=None):
         return False, msg or ("ntfy answered %s" % e.code)
     except Exception as e:
         return False, prime_reason(e)
+
+
+# ---------------------------------------------------------------------------
+# 20.24: NOTIFICATIONS WITHOUT THE NTFY APP (Web Push). A phone on iOS 16.4
+# or later (from the Home Screen icon) and the browsers on computers (Chrome,
+# Edge, Safari, Firefox) can show notifications by themselves. Every
+# notification still goes to the ntfy server as before (the ntfy app, on
+# older iPhones, reads it there); each device that chose "no app" is then
+# sent an empty push (free, through Apple's, Google's, Microsoft's or
+# Mozilla's push service, signed with this dashboard's own VAPID key) and
+# its service worker reads the message from the ntfy server and shows it.
+# No payload means no encryption library is needed - Python only.
+# ---------------------------------------------------------------------------
+# ---- Web Push (VAPID, RFC 8292) in plain Python: P-256 ECDSA (ES256) ----
+_WP_P = 2 ** 256 - 2 ** 224 + 2 ** 192 + 2 ** 96 - 1
+_WP_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+_WP_B = 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b
+_WP_G = (0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+         0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5)
+
+
+def _wp_add(P, Q):
+    """Affine point addition on P-256 (None is the point at infinity)."""
+    if P is None:
+        return Q
+    if Q is None:
+        return P
+    p = _WP_P
+    if P[0] == Q[0]:
+        if (P[1] + Q[1]) % p == 0:
+            return None
+        lam = (3 * P[0] * P[0] - 3) * pow(2 * P[1], p - 2, p) % p
+    else:
+        lam = (Q[1] - P[1]) * pow(Q[0] - P[0], p - 2, p) % p
+    x = (lam * lam - P[0] - Q[0]) % p
+    return x, (lam * (P[0] - x) - P[1]) % p
+
+
+def _wp_mul(k, P):
+    R = None
+    while k:
+        if k & 1:
+            R = _wp_add(R, P)
+        P = _wp_add(P, P)
+        k >>= 1
+    return R
+
+
+def _wp_b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
+
+
+def wp_keys():
+    """A new VAPID key pair: (private number as hex, public key as the
+    browser wants it - 65 bytes, base64url)."""
+    d = secrets.randbelow(_WP_N - 1) + 1
+    x, y = _wp_mul(d, _WP_G)
+    return "%064x" % d, _wp_b64u(b"\x04" + x.to_bytes(32, "big") +
+                                 y.to_bytes(32, "big"))
+
+
+def wp_jwt(priv_hex, aud, sub, hours=12):
+    """The signed VAPID token (ES256) for one push service."""
+    d = int(priv_hex, 16)
+    head = _wp_b64u(b'{"typ":"JWT","alg":"ES256"}')
+    body = _wp_b64u(json.dumps({"aud": aud, "exp": int(time.time()) +
+                                int(hours * 3600), "sub": sub},
+                               separators=(",", ":")).encode())
+    msg = (head + "." + body).encode("ascii")
+    z = int.from_bytes(hashlib.sha256(msg).digest(), "big")
+    while True:
+        k = secrets.randbelow(_WP_N - 1) + 1
+        r = _wp_mul(k, _WP_G)[0] % _WP_N
+        s = pow(k, _WP_N - 2, _WP_N) * (z + r * d) % _WP_N
+        if r and s:
+            break
+    return head + "." + body + "." + _wp_b64u(r.to_bytes(32, "big") +
+                                               s.to_bytes(32, "big"))
+
+
+def wp_send(endpoint, priv_hex, pub_b64, sub, ttl=43200, urgency="high"):
+    """One push with no payload (the page's service worker then fetches the
+    message itself). (http status, short reason); 404/410 = subscription gone."""
+    u = urllib.parse.urlparse(str(endpoint or ""))
+    if u.scheme != "https" or not u.netloc:
+        return 0, "not a push address"
+    tok = wp_jwt(priv_hex, "%s://%s" % (u.scheme, u.netloc), sub)
+    req = urllib.request.Request(endpoint, data=b"", method="POST", headers={
+        "TTL": str(int(ttl)), "Urgency": urgency, "Content-Length": "0",
+        "Authorization": "vapid t=%s, k=%s" % (tok, pub_b64)})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, ""
+    except urllib.error.HTTPError as e:
+        try:
+            why = e.read()[:160].decode("utf-8", "replace")
+        except Exception:
+            why = ""
+        return e.code, why
+    except Exception as e:
+        return 0, str(e)[:80]
+
+
+WEBPUSH_FILE = os.path.join(DATA_DIR, "webpush.json")
+WP_LOCK = threading.Lock()
+WP_SUB = "mailto:capital-compass@users.noreply.github.com"
+WP_LAST = {"at": 0, "error": "", "sent": 0}
+# the push services of the browsers - nothing else is ever sent to
+WP_HOSTS = re.compile(r"^(fcm\.googleapis\.com|[a-z0-9-]+\.google\.com|"
+                      r"updates\.push\.services\.mozilla\.com|"
+                      r"([a-z0-9-]+\.)?push\.apple\.com|"
+                      r"[a-z0-9-]+\.notify\.windows\.com)$")
+
+
+def wp_read():
+    with WP_LOCK:
+        d = _read_json(WEBPUSH_FILE, {})
+        if not d.get("priv") or not d.get("pub"):
+            d["priv"], d["pub"] = wp_keys()
+            d.setdefault("subs", [])
+            _write_json(WEBPUSH_FILE, d)
+        d.setdefault("subs", [])
+        return d
+
+
+def wp_save(fn):
+    with WP_LOCK:
+        d = _read_json(WEBPUSH_FILE, {})
+        if not d.get("priv"):
+            return d
+        d.setdefault("subs", [])
+        fn(d)
+        _write_json(WEBPUSH_FILE, d)
+        return d
+
+
+def wp_topics(p):
+    """The ntfy names a profile's notifications go to: codes, messages and
+    rule notices; news and price alerts."""
+    return [t for t in (code_channel(p), news_topic(p)) if t]
+
+
+def wp_fanout(topic, only=None):
+    """An empty push to every device that chose notifications with no app
+    for this ntfy name (in the background - ntfy_send never waits)."""
+    if not topic:
+        return 0
+    d = _read_json(WEBPUSH_FILE, {})
+    subs = [s for s in d.get("subs") or [] if topic in (s.get("topics") or [])
+            and (only is None or s.get("endpoint") == only)]
+    if not subs or not d.get("priv"):
+        return 0
+
+    def go():
+        gone = []
+        for s in subs:
+            code, why = wp_send(s["endpoint"], d["priv"], d["pub"], WP_SUB)
+            WP_LAST.update(at=time.time(), sent=WP_LAST["sent"] + (code in (
+                200, 201, 202)), error="" if code in (200, 201, 202) else
+                "%s %s" % (code, why[:60]))
+            if code in (404, 410):
+                gone.append(s["endpoint"])
+        if gone:
+            wp_save(lambda x: x.update(subs=[s for s in x["subs"] if
+                                             s.get("endpoint") not in gone]))
+            threading.Thread(target=wp_cloud_sync, daemon=True).start()
+    threading.Thread(target=go, daemon=True).start()
+    return len(subs)
+
+
+def wp_api(data):
+    """The page's and the phone's requests: cfg, sub, unsub, test."""
+    op = str(data.get("op") or "")
+    p = profile_read()
+    topics = wp_topics(p)
+    d = wp_read()
+    ep = str(((data.get("sub") or {}).get("endpoint")) or data.get("endpoint")
+             or "")[:600]
+    mine = lambda: [{"id": s.get("id"), "label": s.get("label"),
+                     "made": s.get("made"), "here": s.get("endpoint") == ep}
+                    for s in d["subs"] if s.get("pid") == p.get("id")]
+    if op == "cfg":
+        if ep:                          # names changed since: kept up to date
+            d = wp_save(lambda x: [s.update(topics=topics) for s in x["subs"]
+                                   if s.get("endpoint") == ep])
+        return 200, {"ok": True, "pub": d["pub"], "topics": topics,
+                     "server": NTFY, "devices": mine(),
+                     "on": any(s.get("endpoint") == ep for s in d["subs"])}
+    if not topics:
+        return 200, {"ok": False, "error": "This profile has no ntfy name "
+                     "yet - open Profile once and Save."}
+    if op in ("sub", "test", "unsub"):
+        u = urllib.parse.urlparse(ep)
+        if u.scheme != "https" or not WP_HOSTS.match(u.hostname or ""):
+            return 400, {"ok": False, "error": "That is not a browser's push "
+                         "address."}
+    if op == "sub":
+        label = re.sub(r"[^\w .,·()/+-]", "", str(data.get("label") or
+                                                  "A device"))[:60]
+
+        def add(x):
+            x["subs"] = [s for s in x["subs"] if s.get("endpoint") != ep]
+            x["subs"].append({"id": secrets.token_hex(5), "endpoint": ep,
+                              "topics": topics, "pid": p.get("id"),
+                              "label": label,
+                              "made": time.strftime("%d %b %Y %H:%M")})
+            x["subs"] = x["subs"][-40:]
+        d = wp_save(add)
+        threading.Thread(target=wp_cloud_sync, daemon=True).start()
+        return 200, {"ok": True, "devices": mine()}
+    if op == "unsub":
+        d = wp_save(lambda x: x.update(subs=[s for s in x["subs"] if
+                                             s.get("endpoint") != ep]))
+        threading.Thread(target=wp_cloud_sync, daemon=True).start()
+        return 200, {"ok": True, "devices": mine()}
+    if op == "test":
+        if not any(s.get("endpoint") == ep for s in d["subs"]):
+            return 200, {"ok": False, "error": "Notifications are not on for "
+                         "this device - turn them on first."}
+        ok, err = ntfy_send(topics[0], "Test from your dashboard",
+                            "Notifications work on this device - no app "
+                            "needed. Sent %s." % time.strftime("%H:%M"),
+                            tags="white_check_mark", push=False)
+        if not ok:
+            return 200, {"ok": False, "error": "The message could not be "
+                         "sent (%s)." % err}
+        code, why = wp_send(ep, d["priv"], d["pub"], WP_SUB)
+        return 200, {"ok": code in (200, 201, 202), "code": code,
+                     "error": "" if code in (200, 201, 202) else
+                     "The push service answered %s %s" % (code, why[:80])}
+    return 400, {"ok": False, "error": "unknown request"}
+
+
+def wp_cloud_value(topic):
+    """What GitHub's news program needs to push to the devices with no app:
+    the key and the push addresses of the devices that get this news."""
+    d = _read_json(WEBPUSH_FILE, {})
+    eps = [s["endpoint"] for s in d.get("subs") or []
+           if topic and topic in (s.get("topics") or [])]
+    if not eps or not d.get("priv"):
+        return ""
+    return json.dumps({"priv": d["priv"], "pub": d["pub"], "sub": WP_SUB,
+                       "eps": eps[:30]}, separators=(",", ":"))
+
+
+def wp_cloud_sync():
+    """The devices' push addresses into the GitHub secret WEBPUSH, when they
+    changed (at once after a change here, and with the hourly sync)."""
+    try:
+        d = cloud_read()
+        token = cloud_token(d)
+        if not d.get("on") or not token or not d.get("repo"):
+            return
+        val = wp_cloud_value(d.get("topic") or news_topic(profile_read()))
+        h = hashlib.sha1(val.encode()).hexdigest() if val else ""
+        if h == (d.get("wp") or ""):
+            return
+        with CLOUD["lock"]:
+            ok, err = _cloud_secret(token, d["repo"], "WEBPUSH_" + d["id"]
+                                    if d.get("shared") else "WEBPUSH",
+                                    val or "{}")
+            if ok:
+                d2 = cloud_read()
+                d2["wp"] = h
+                _write_json(cloud_path(), d2)
+            else:
+                CLOUD["error"] = err[:120]
+    except Exception as e:
+        WP_LAST["error"] = "GitHub: %s" % str(e)[:80]
+
+
+# the service worker part that shows a push (served at /cc-sw.js for the
+# laptop page, and added to the phone page's own service worker)
+PUSH_SW = r"""
+// 20.24: notifications with no app. A push carries no words: this reads what
+// was just sent from the ntfy server (where the dashboard and GitHub post
+// it) and shows it - exactly one notification for each push.
+const CCP = 'cc-push';
+const CC_HOME = self.location.pathname === '/sw.js' ? '/' + self.location.search : '/';
+const CC_ICON = self.location.pathname === '/sw.js' ? '/icon-180.png' + self.location.search : '/vendor/icon-180.png';
+async function ccGet(k, d) { try { const c = await caches.open(CCP); const r = await c.match(k); return r ? await r.json() : d; } catch (e) { return d; } }
+async function ccPut(k, v) { try { const c = await caches.open(CCP); await c.put(k, new Response(JSON.stringify(v), { headers: { 'Content-Type': 'application/json' } })); } catch (e) { /* kept next time */ } }
+async function ccShow() {
+  const cfg = await ccGet('/cc-push-cfg', {});
+  const seen = await ccGet('/cc-push-seen', { ids: [], last: {} });
+  const server = cfg.server || 'https://ntfy.sh/';
+  let got = [];
+  for (const t of (cfg.topics || [])) {
+    try {
+      const since = (seen.last || {})[t] || '30m';
+      const r = await fetch(server + encodeURIComponent(t) + '/json?poll=1&since=' + encodeURIComponent(since), { cache: 'no-store' });
+      (await r.text()).split('\n').forEach(l => { try { const m = JSON.parse(l); if (m && m.event === 'message') got.push(Object.assign(m, { _t: t })); } catch (x) { /* not a message */ } });
+    } catch (x) { /* that one could not be read */ }
+  }
+  const now = Date.now() / 1000;
+  got = got.filter(m => !(seen.ids || []).includes(m.id) && (!m.time || now - m.time < 3 * 3600))
+    .sort((a, b) => (a.time || 0) - (b.time || 0));
+  const m = got[0];
+  if (m) {
+    seen.ids = (seen.ids || []).concat([m.id]).slice(-300);
+    seen.last = seen.last || {}; seen.last[m._t] = m.id;
+    await ccPut('/cc-push-seen', seen);
+    const body = String(m.message || '').replace(/\s*#cas[a-z]*\|\S+/g, '').trim();
+    return self.registration.showNotification(m.title || 'Capital Compass',
+      { body: body.slice(0, 500), tag: 'cc-' + m.id, icon: CC_ICON, badge: CC_ICON, data: { url: m.click || '' } });
+  }
+  // nothing new could be read just now: a notification is still shown (an
+  // iPhone stops the pushes of a page that shows nothing)
+  return self.registration.showNotification('Capital Compass',
+    { body: 'Something new came - open the dashboard to see it.', tag: 'cc-new', icon: CC_ICON, data: { url: '' } });
+}
+self.addEventListener('push', e => e.waitUntil(ccShow()));
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  const url = (e.notification.data || {}).url || '';
+  e.waitUntil((async () => {
+    if (/^https?:/.test(url)) return self.clients.openWindow(url);
+    const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    if (all.length) return all[0].focus();
+    return self.clients.openWindow(CC_HOME);
+  })());
+});
+"""
+PUSH_SW_PAGE = r"""
+self.addEventListener('install', e => self.skipWaiting());
+self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));
+""" + PUSH_SW
 
 
 def auth_notice(kind, text):
@@ -29414,8 +32671,10 @@ def phone_data():
     idx = [{"name": r["name"], "last": r.get("last"), "pct": r.get("pct"),
             "bad": bool(r.get("bad")), "alert": bool(r.get("alert")),
             "why": r.get("why", ""), "sym": r.get("sym", ""),
-            "scale": INDEX_SCALE.get(r["name"], 1)}
-           for r in (TICKER["rows"] or []) if r.get("last")]
+            "scale": INDEX_SCALE.get(r["name"], 1),
+            "nf": bool(r.get("nofetch")), "open": r.get("open"),
+            "closeOf": r.get("closeOf", "")}
+           for r in map(index_mark, TICKER["rows"] or []) if r.get("last")]
     p = market_pulse()
     edit = {s: {f: str((notes.get(s) or {}).get(f) or "")
                 for f in PHONE_FIELDS}
@@ -29486,6 +32745,7 @@ def phone_news():
             "world": short(NEWS.get("global") or [], 15),
             "kolkata": short(NEWS.get("local") or [], 15),
             "ready": NEWS.get("at", 0) > 0,
+            "boxes": nbx_all(short=True)["boxes"],
             "rules": {"bengal": list(BENGAL_PLACES) +
                       list(BENGAL_PEOPLE), "elsewhere": list(ELSEWHERE),
                       "border": list(NOT_OUR_BORDER)}}
@@ -29613,8 +32873,20 @@ class PhoneHandler(BaseHTTPRequestHandler):
                 return
             ctype = "application/x-x509-ca-cert"
         elif p.path == "/sw.js" and tls:
-            body = PHONE_SW.encode("utf-8")
+            body = (PHONE_SW + PUSH_SW).encode("utf-8")
             ctype = "text/javascript; charset=utf-8"
+        elif p.path == "/manifest.json":
+            # 20.24: what the iPhone needs to treat the Home Screen icon as
+            # an app that may show notifications (iOS 16.4 or later)
+            body = json.dumps({
+                "name": "Capital Compass", "short_name": "Compass",
+                "start_url": "/?k=" + key, "scope": "/", "display": "standalone",
+                "background_color": "#1f3864", "theme_color": "#1f3864",
+                "icons": [{"src": "/icon-180.png?k=" + key, "sizes": "180x180",
+                           "type": "image/png"},
+                          {"src": "/icon-512.png?k=" + key, "sizes": "512x512",
+                           "type": "image/png"}]}).encode("utf-8")
+            ctype = "application/manifest+json"
         elif p.path in ("/icon-180.png", "/icon-512.png"):
             try:
                 with open(os.path.join(HERE, "vendor", p.path.lstrip("/")),
@@ -29623,9 +32895,9 @@ class PhoneHandler(BaseHTTPRequestHandler):
             except Exception:
                 body = b""
             ctype = "image/png"
-        elif p.path == "/lang.js":
+        elif p.path in ("/lang.js", "/newspaper.js"):
             try:
-                with open(os.path.join(HERE, "lang.js"), "rb") as f:
+                with open(os.path.join(HERE, p.path.lstrip("/")), "rb") as f:
                     body = f.read()
             except Exception:
                 body = b""
@@ -29644,6 +32916,9 @@ class PhoneHandler(BaseHTTPRequestHandler):
             ctype = "application/json; charset=utf-8"
         elif p.path == "/api/m":
             body = json.dumps(phone_data()).encode("utf-8")
+            ctype = "application/json; charset=utf-8"
+        elif p.path == "/api/m/newsboxes":
+            body = json.dumps(nbx_all(short=True)).encode("utf-8")
             ctype = "application/json; charset=utf-8"
         elif p.path == "/api/m/news":
             body = json.dumps(phone_news()).encode("utf-8")
@@ -29769,6 +33044,10 @@ def phone_post(path, data):
     into YESTERDAY. Returns (http status, reply)."""
     if not isinstance(data, dict):
         return 400, {"ok": False}
+    if path == "/api/m/newsboxes":
+        return 200, nbx_save(data.get("boxes"))
+    if path == "/api/m/synopsis":
+        return 200, synopses(data.get("items"))
     if path == "/api/m/translate":
         return 200, {"ok": True, "map": translate_texts(
             (data.get("texts") or [])[:200], str(data.get("lang") or ""))}
@@ -29788,6 +33067,8 @@ def phone_post(path, data):
         return 200, {"ok": True}
     if path == "/api/m/chartlayout":
         return 200, phone_chart_save(data)
+    if path == "/api/m/webpush":
+        return wp_api(data)
     if path == "/api/m/eod":
         ok = False
         with EOD_LOCK:
@@ -30228,7 +33509,7 @@ def main():
     threading.Thread(target=lambda: picks_archive(picks_read()),
                      daemon=True).start()
     for fn in (bulk_poller, sweep_poller, active_poller,
-               event_watcher, news_watcher, ticker_watcher, reco_watcher,
+               event_watcher, news_watcher, ticker_watcher, reco_watcher, nbx_watcher,
                backup_watcher, wk52_watcher, pulse_watcher,
                connection_watcher, beta_refresh_loop, tickertape_warm_loop,
                eod_watcher, admin_poller, bans_poller, preview_watcher, rules_watcher,
@@ -30236,6 +33517,7 @@ def main():
                acc_backup_loop, asset_loop, funda_loop, advtax_loop,
                reco_track_loop, tax_rule_loop, tv_calls_loop):
         threading.Thread(target=fn, daemon=True).start()
+    threading.Thread(target=page_watch, daemon=True).start()   # 20.24
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -30349,18 +33631,22 @@ def _hold_alerts_make():
     # or more in a share he holds, the last two days)
     dl = mkt_deals()
     cut = (datetime.date.today() - datetime.timedelta(days=3)).isoformat()
-    for r in (dl.get("rows") or []) if dl.get("ok") else []:
-        sym = str(r.get("sym") or "").upper()
-        val = (r.get("qty") or 0) * (r.get("price") or 0)
-        if sym in held and str(r.get("date") or "") >= cut and val >= 5e7:
-            alerts.append({"key": "dl|%s|%s|%s|%s|%s" % (
-                r.get("date"), sym, r.get("who"), r.get("side"), r.get("qty")),
-                "sym": sym, "kind": r.get("kind"), "score": val / 1e7,
-                "text": "%s %s %s: %s shares at \u20b9%s (\u20b9%.1f crore), %s"
-                % (r.get("who"), "bought" if r.get("side") == "BUY" else
-                   "sold", sym, "{:,.0f}".format(r.get("qty") or 0),
-                   r.get("price"), val / 1e7, r.get("kind") + " deal on " +
-                   str(r.get("date")))})
+    # 20.24: one alert per trade - NSE lists a trade as bulk AND block,
+    # and the buyer and the seller on lines of their own
+    for t in (dl.get("trades") or []) if dl.get("ok") else []:
+        sym = str(t.get("sym") or "").upper()
+        val = t.get("value") or 0
+        if sym in held and str(t.get("date") or "") >= cut and val >= 5e7:
+            b, s = ", ".join(t["buyers"]), ", ".join(t["sellers"])
+            alerts.append({"key": "dl|%s|%s|%s|%s" % (
+                t.get("date"), sym, t.get("qty"), t.get("price")),
+                "sym": sym, "kind": " + ".join(t["kinds"]), "score": val / 1e7,
+                "text": "%s %s shares of %s at \u20b9%s (\u20b9%.1f crore)%s"
+                ", %s deal on %s" % (
+                    (b + " bought") if b else (s + " sold"),
+                    "{:,.0f}".format(t.get("qty") or 0), sym, t.get("price"),
+                    val / 1e7, (" from " + s) if b and s else "",
+                    " + ".join(t["kinds"]), t.get("date"))})
     alerts.sort(key=lambda a: -a["score"])
     return {"ok": True, "alerts": alerts[:12], "held": len(held),
             "baseline": first, "dealsOk": bool(dl.get("ok")),
@@ -30569,11 +33855,36 @@ def stock_score(sym):
              _lin(ch, -4, 4, 4))
     else:
         part("Ownership", "FIIs + DIIs, change", "not given", "-", 4, None)
-    pv = dict(((co.get("nse") or {}).get("pledge") or {}).get("vals") or [])
+    pl = (co.get("nse") or {}).get("pledge") or {}
+    pv = dict(pl.get("vals") or [])
     pp = next((_sn(v) for k, v in pv.items() if "promoter shares" in
                k.lower()), None)
-    part("Ownership", "Promoters' shares pledged", "0%: 2; 10% or more: 0",
-         "%s%%" % pp if pp is not None else "-", 2, _lin(pp, 10, 0, 2))
+    # 20.24: no entry in NSE's pledge data = nothing pledged (NSE lists a
+    # company there once its promoters file a pledge); else what was read
+    # before for a share he holds; else Trendlyne's "Zero Promoter Pledge"
+    src_pl = "NSE, filed %s" % (pl.get("date") or "?")
+    if pp is None and pl.get("none"):
+        pp, src_pl = 0.0, "no pledge filing on NSE for %s" % sym
+    if pp is None:
+        seen = (_read_json(PLEDGE_FILE, {}) or {}).get(sym) or {}
+        if isinstance(seen.get("pct"), (int, float)):
+            pp, src_pl = float(seen["pct"]), "NSE, as at %s (read %s)" % (
+                seen.get("qtr", "?"), seen.get("at", "?"))
+    if pp is None:
+        try:
+            sw = tl_swot(sym)
+            if any("Zero Promoter Pledge" in x["name"] for x in
+                   (sw.get("groups") or {}).get("strengths") or []):
+                pp, src_pl = 0.0, "Trendlyne: in its Zero Promoter Pledge list"
+        except Exception:
+            pass
+    if pp is None:
+        part("Ownership", "Promoters' shares pledged", "not known (NSE and "
+             "Trendlyne could not be read) - counted neutral: 1 of 2",
+             "not known", 2, 1.0)
+    else:
+        part("Ownership", "Promoters' shares pledged", "%s. 0%%: 2; 10%% or "
+             "more: 0" % src_pl, "%s%%" % pp, 2, _lin(pp, 10, 0, 2))
     # DELIVERY AND DEALS 10
     dv = deliv_all()
     dp = dv["map"].get(sym)
@@ -30585,8 +33896,8 @@ def stock_score(sym):
         net = sum(((r.get("qty") or 0) * (1 if r.get("side") == "BUY" else -1))
                   for r in dl.get("rows") or [] if str(r.get("sym")).upper()
                   == sym)
-        n = sum(1 for r in dl.get("rows") or [] if str(r.get("sym")).upper()
-                == sym)
+        n = sum(1 for t in dl.get("trades") or [] if str(t.get("sym"))
+                .upper() == sym)          # 20.24: a trade once, not per line
         part("Delivery and deals", "Bulk and block deals, 10 days", "none: 2; "
              "more bought than sold: 4; more sold: 0", "%d deal%s, net %s" % (
                  n, "" if n == 1 else "s", "{:+,.0f}".format(net)) if n else
@@ -30606,13 +33917,49 @@ def stock_score(sym):
              "sell-side 0" % (cl, rc.get("house") or "?", rc.get("on") or "?"),
              cl, 6, cp)
         tg = to_number(rc.get("target"))
+        tsrc = "%s's target" % (rc.get("house") or "the broker")
+        if not tg:
+            # 20.24: the call came without a target - Trendlyne's average
+            try:
+                tg = to_number(tl_consensus(sym).get("target"))
+                tsrc = "Trendlyne's average target (the call had none)"
+            except Exception:
+                tg = None
         up = (tg / price - 1) * 100 if tg and price else None
-        part("Analysts", "Room to the target", "target %s against %s; 0%% or "
-             "less: 0; 20%% or more: 4" % (tg, price), "%+.1f%%" % up
-             if up is not None else "-", 4, _lin(up, 0, 20, 4))
+        if up is None:
+            part("Analysts", "Room to the target", "no target price with the "
+                 "call, and Trendlyne's average target could not be read - "
+                 "counted neutral: 2 of 4", "not known", 4, 2.0)
+        else:
+            part("Analysts", "Room to the target", "%s %s against %s; 0%% or "
+                 "less: 0; 20%% or more: 4" % (tsrc, tg, price),
+                 "%+.1f%%" % up, 4, _lin(up, 0, 20, 4))
     else:
-        part("Analysts", "Broker calls", "no call found for %s" % sym, "-",
-             10, None)
+        # 20.24: no broker call on file - Trendlyne's consensus instead;
+        # truly unknown counts neutral (5 of 10), and says so
+        try:
+            tc = tl_consensus(sym)
+        except Exception:
+            tc = {}
+        if tc.get("rec"):
+            cl = tc["rec"].upper()
+            cp = 6.0 if re.search(r"BUY|ACCUMULATE|OUTPERFORM", cl) else \
+                0.0 if re.search(r"SELL|REDUCE|UNDERPERFORM", cl) else 3.0
+            part("Analysts", "Consensus (Trendlyne)", "%s from %s analysts "
+                 "(no single broker call on file): buy-side 6, hold 3, "
+                 "sell-side 0" % (cl, tc.get("analysts") or "?"), cl, 6, cp)
+            tg = tc.get("target")
+            up = (tg / price - 1) * 100 if tg and price else None
+            part("Analysts", "Room to the average target", "target %s "
+                 "against %s; 0%% or less: 0; 20%% or more: 4" % (tg, price),
+                 "%+.1f%%" % up if up is not None else "-", 4,
+                 _lin(up, 0, 20, 4) if up is not None else 2.0)
+        else:
+            part("Analysts", "Broker calls", "none on file for %s and "
+                 "Trendlyne's consensus could not be read%s - counted "
+                 "neutral: 5 of 10" % (sym, (" (%s)" % (tc.get("err1") or
+                                                       ""))[:200] if tc else
+                                       ""), "not known", 10, 5.0)
     got = sum(p["pts"] for p in parts if p["pts"] is not None)
     avail = sum(p["max"] for p in parts if p["pts"] is not None)
     if avail < 50:
@@ -30622,6 +33969,7 @@ def stock_score(sym):
     out = {"ok": True, "sym": sym, "name": co.get("name") or sym,
            "score": round(got / avail * 100), "got": round(got, 1),
            "avail": avail, "parts": parts, "at": time.strftime("%d %b %H:%M")}
+    out["says"] = score_words(out)
     SCORE_CACHE[sym] = (time.time(), out)
     return out
 
@@ -30721,6 +34069,7 @@ def mkt_deals():
                     % "; ".join(errs)}
         rows.sort(key=lambda r: (r["date"], r["sym"]), reverse=True)
         return {"ok": True, "rows": rows, "from": t0.isoformat(),
+                "trades": m24_trades(rows),     # 20.24: one per trade
                 "to": t1.isoformat(), "warn": errs,
                 "mineCount": sum(1 for r in rows if r["mine"])}
     return _mkt_cached("deals", 30 * 60, make)
@@ -30918,7 +34267,8 @@ def mkt_stars():
                         r'"[^>]*>(.*?)</a>', body or "", re.S):
                     t = _txt(txt)
                     m = re.search(r"(-?[\d.]+)\s*%\s*$", t)
-                    res.append({"sym": href.upper(), "text": t[:60],
+                    res.append({"sym": href.upper(),
+                                "text": m24_full(href.upper(), t)[:90],
                                 "chg": float(m.group(1)) if m else None,
                                 "mine": href.upper() in mine})
                 return res
@@ -30959,9 +34309,1776 @@ def mkt_stars():
     return _mkt_cached("stars", 12 * 3600, make)
 
 
+# =========================================================================
+# 20.24 (market helper): OPPORTUNITIES beyond his lists (a technical scan
+# of the NIFTY 500 joined with the news, each with entry, target and stop),
+# events AHEAD in his shares (OFS, stake sales, fund raising, board
+# meetings, results, record and ex-dates) with alerts before they happen,
+# FII / DII holding by quarter in his shares, bulk / block deals one line
+# per trade, the big investors' changes this quarter, the TV-call
+# scorecard, and an index box as full for every index as for the Nifty 50.
+# No figure is shown without its date; what could not be read says so.
+# =========================================================================
+M24_BARS = {}
+M24_DELIV = {}
+M24_LOCK = threading.Lock()
+
+
+def m24_bars(sym, rng="1y"):
+    """[(day, open, high, low, close, volume)] of an NSE share, oldest
+    first, kept an hour. Empty when the chart source does not answer."""
+    key = (sym, rng)
+    hit = M24_BARS.get(key)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    byday = {}
+    try:
+        bars, _m, _e = yahoo_ohlc(sym + ".NS", rng, "1d")
+        for b in bars or []:
+            if len(b) < 6 or None in (b[2], b[3], b[4]):
+                continue
+            day = datetime.datetime.fromtimestamp(
+                b[0] + IST_SHIFT, datetime.timezone.utc).date().isoformat()
+            byday[day] = (day, b[1] or b[4], b[2], b[3], b[4], b[5] or 0)
+    except Exception:
+        byday = {}
+    out = [byday[k] for k in sorted(byday)]
+    # the chart source can be a day behind: the missing trading days come
+    # from NSE's own end-of-day file (open, high, low, close, volume)
+    if out:
+        today = datetime.date.today()
+        want, d = [], today
+        if is_trading_day(today) and datetime.datetime.now().hour >= 18:
+            want.append(today)
+        for _ in range(5):
+            d = prior_trading_day(d)
+            want.append(d)
+        for day in sorted(x for x in want if x.isoformat() > out[-1][0]):
+            mp = _m24_bhav(day)
+            r = (mp or {}).get(sym)
+            if r and r[3]:
+                out.append((day.isoformat(),) + tuple(r[:5]))
+    with M24_LOCK:
+        M24_BARS[key] = (time.time() if out else time.time() - 3000, out)
+        if len(M24_BARS) > 900:
+            for k in sorted(M24_BARS, key=lambda k: M24_BARS[k][0])[:300]:
+                M24_BARS.pop(k, None)
+    return out
+
+
+def m24_fresh(bars):
+    """True when the newest bar is today's or the latest trading day's."""
+    if not bars:
+        return False
+    return bars[-1][0] >= prior_trading_day(
+        datetime.date.today()).isoformat()
+
+
+def _m24_sma(v, n):
+    return sum(v[-n:]) / float(n) if len(v) >= n else None
+
+
+def _m24_rsi(c, n=14):
+    if len(c) < n + 15:
+        return None
+    g = l = 0.0
+    for i in range(1, n + 1):
+        d = c[i] - c[i - 1]
+        g += max(d, 0)
+        l += max(-d, 0)
+    g, l = g / n, l / n
+    for i in range(n + 1, len(c)):
+        d = c[i] - c[i - 1]
+        g = (g * (n - 1) + max(d, 0)) / n
+        l = (l * (n - 1) + max(-d, 0)) / n
+    return 100.0 if l == 0 else 100 - 100 / (1 + g / l)
+
+
+def _m24_atr(b, n=14):
+    tr = [max(b[i][2] - b[i][3], abs(b[i][2] - b[i - 1][4]),
+              abs(b[i][3] - b[i - 1][4])) for i in range(1, len(b))]
+    if len(tr) < n + 1:
+        return None
+    a = sum(tr[:n]) / n
+    for x in tr[n:]:
+        a = (a * (n - 1) + x) / n
+    return a
+
+
+def m24_tech(sym, ltp=None, nifty3m=None):
+    """The technical reading of one share from its daily bars: the setup it
+    is in (if any), and an entry, a stop and a target. None when the bars
+    are missing or not the latest - never an old reading."""
+    b = m24_bars(sym)
+    if len(b) < 130 or not m24_fresh(b):
+        return None
+    c = [x[4] for x in b]
+    v = [x[5] for x in b]
+    last = c[-1]
+    s20, s50, s200 = _m24_sma(c, 20), _m24_sma(c, 50), _m24_sma(c, 200)
+    rsi, atr = _m24_rsi(c), _m24_atr(b)
+    if not atr or not s50:
+        return None
+    avgv = sum(v[-21:-1]) / 20.0 if len(v) > 21 else 0
+    vr = v[-1] / avgv if avgv else None
+    hi20 = max(x[2] for x in b[-21:-1])
+    lo10 = min(x[3] for x in b[-10:])
+    hi52 = max(x[2] for x in b[-250:])
+    day = (c[-1] / c[-2] - 1) * 100 if c[-2] else 0
+    rng = b[-1][2] - b[-1][3]
+    pos = (c[-1] - b[-1][3]) / rng if rng > 0 else 0.5
+    r1m = (c[-1] / c[-22] - 1) * 100
+    r3m = (c[-1] / c[-64] - 1) * 100
+    trend = s200 is not None and last > s50 > s200
+    t = {"day": b[-1][0], "close": round(last, 2), "sma20": s20,
+         "sma50": round(s50, 2), "sma200": round(s200, 2) if s200 else None,
+         "rsi": round(rsi, 1) if rsi is not None else None,
+         "atr": round(atr, 2), "volx": round(vr, 2) if vr else None,
+         "hi52": round(hi52, 2), "r1m": round(r1m, 1), "r3m": round(r3m, 1),
+         "dayPct": round(day, 2), "setup": "", "score": 0.0, "notes": []}
+    entry = float(ltp or last)
+    setup, stop = "", None
+    if (last > hi20 and last >= 0.97 * hi52 and (vr or 0) >= 1.5 and trend
+            and (rsi or 0) < 80):
+        setup = "breakout"
+        stop = max(entry - 2 * atr, min(lo10, hi20 - 0.5 * atr))
+        t["notes"].append("closed above its 20-day high (%s) near the 52-week "
+                          "high (%s) on %.1f times the usual volume"
+                          % (_inr0(hi20), _inr0(hi52), vr))
+    elif (day >= 4 and (vr or 0) >= 2.5 and pos >= 0.7 and last > s50 and
+          (s200 is None or last > s200) and (rsi or 0) < 80):
+        setup = "surge"
+        stop = max(b[-1][3], entry - 2 * atr)
+        t["notes"].append("rose %.1f%% on %.1f times the usual volume and "
+                          "closed near the day's high" % (day, vr))
+    elif (s200 is not None and s50 > s200 and last > s200 and
+          0.99 * s50 <= last <= 1.035 * s50 and rsi is not None and
+          38 <= rsi <= 56 and r3m > 8 and c[-1] > c[-2]):
+        setup = "pullback"
+        stop = min(s50 * 0.97, lo10)
+        t["notes"].append("an uptrend (50-day average above the 200-day) that "
+                          "has pulled back to its 50-day average (%s) and "
+                          "turned up" % _inr0(s50))
+    if not setup:
+        return t
+    risk = entry - stop
+    if risk <= 0:
+        return t
+    if risk / entry < 0.025:                  # a stop too close is noise
+        stop = entry * 0.975
+        risk = entry - stop
+    if risk / entry > 0.10:                   # too wide to be a clean trade
+        t["notes"].append("left out: the stop would be more than 10% away")
+        return t
+    target = entry + 2 * risk
+    t.update(setup=setup, entry=round(entry, 2), stop=round(stop, 2),
+             target=round(target, 2), riskPct=round(risk / entry * 100, 1),
+             rewardPct=round((target / entry - 1) * 100, 1))
+    sc = {"breakout": 3.0, "surge": 2.6, "pullback": 2.2}[setup]
+    sc += min(2.0, max(0.0, ((vr or 1) - 1) * 0.6))
+    if nifty3m is not None:
+        sc += max(-1.0, min(2.0, (r3m - nifty3m) / 10.0))
+    if trend:
+        sc += 0.5
+    t["score"] = round(sc, 2)
+    if nifty3m is not None:
+        t["notes"].append("3 months %+.1f%% against the Nifty 50's %+.1f%%"
+                          % (r3m, nifty3m))
+    if rsi is not None:
+        t["notes"].append("RSI %.0f" % rsi)
+    return t
+
+
+def _m24_mw(index):
+    """The marketWatch members of one NSE index (live), with the index's
+    own row; (members, index row, error)."""
+    data, err = IDX_SESSION.fetch(MW + Q(index), "https://www.nseindia.com/"
+                                  "market-data/live-market-indices",
+                                  timeout=20)
+    arr = ((data or {}).get("data") or {}).get("data") \
+        if isinstance(data, dict) and isinstance(data.get("data"), dict) \
+        else None
+    if not isinstance(arr, list) or not arr:
+        return [], None, err or "NSE sent nothing"
+    head = next((r for r in arr if r.get("priority") == 1), None)
+    mem = [r for r in arr if r.get("priority") != 1 and r.get("symbol")]
+    return mem, head, ""
+
+
+SETUP_WORDS = {"breakout": "Breakout", "surge": "Volume surge",
+               "pullback": "Pullback in an uptrend"}
+
+
+def m24_scan(mine):
+    """The technical scan: every NIFTY 500 share outside his lists, first
+    sifted on NSE's live figures, then the likeliest 60 read on a year of
+    daily bars. Only clean setups with a stop within 10% are kept."""
+    mem, _h, err = _m24_mw("NIFTY 500")
+    if not mem:
+        return [], "the NIFTY 500 list could not be read (%s)" % err
+    pre = []
+    for r in mem:
+        s = str(r.get("symbol") or "").upper()
+        ltp = to_number(r.get("lastPrice"))
+        val = to_number(r.get("totalTradedValue")) or 0
+        if not s or s in mine or not ltp or ltp < 30 or val < 1.5e8:
+            continue
+        near = to_number(r.get("nearWKH"))
+        p, p30 = to_number(r.get("pChange")) or 0, \
+            to_number(r.get("perChange30d")) or 0
+        p365 = to_number(r.get("perChange365d")) or 0
+        sc = 0.0
+        if near is not None and near <= 3:
+            sc += 2
+        if p >= 3:
+            sc += 2
+        if p30 >= 8:
+            sc += 1
+        if p365 >= 20:
+            sc += 1
+        if p365 >= 20 and -10 <= p30 <= 1:
+            sc += 1.5
+        if sc > 0:
+            pre.append((sc, s, ltp, r))
+    pre.sort(key=lambda x: -x[0])
+    pre = pre[:60]
+    n3 = None
+    try:
+        nb = [x for x in (yahoo_ohlc("^NSEI", "6mo", "1d")[0] or [])
+              if x[4]]
+        if len(nb) > 64:
+            n3 = (nb[-1][4] / nb[-64][4] - 1) * 100
+    except Exception:
+        n3 = None
+    res = {}
+
+    def one(s, ltp):
+        try:
+            res[s] = m24_tech(s, ltp, n3)
+        except Exception:
+            res[s] = None
+    ts = []
+    for _sc, s, ltp, _r in pre:
+        t = threading.Thread(target=one, args=(s, ltp), daemon=True)
+        t.start()
+        ts.append(t)
+        if len(ts) >= 6:
+            ts.pop(0).join(30)
+    for t in ts:
+        t.join(30)
+    rows = []
+    for _sc, s, ltp, r in pre:
+        t = res.get(s)
+        if not t or not t.get("setup"):
+            continue
+        nm = str(r.get("companyName") or "").title()[:50]
+        rows.append({"sym": s, "name": nm, "price": ltp, "tech": t,
+                     "score": t["score"]})
+    rows.sort(key=lambda x: -x["score"])
+    return rows, ""
+
+
+def _m24_opp_row(sym, t, name="", news=None):
+    """One opportunity line: the reasons in plain words, with its levels."""
+    reasons = []
+    if t and t.get("setup"):
+        reasons.append("%s: %s (daily bars to %s)" % (
+            SETUP_WORDS[t["setup"]], "; ".join(t["notes"][:3]), t["day"]))
+    elif t:
+        reasons.append("Technicals: no clean setup (%s)" % "; ".join(
+            ["%s %s" % (k, v) for k, v in (("RSI", t.get("rsi")),
+                                           ("3 months %", t.get("r3m")))
+             if v is not None]))
+    if news:
+        reasons.insert(0, "News: %s (%s)" % (news.get("why") or "",
+                                             news.get("source") or ""))
+    kind = "both" if news and t and t.get("setup") else \
+        "news" if news else "tech"
+    strength = "Very strong" if kind == "both" or (t and t.get("score", 0)
+                                                    >= 5.5) else "Strong"
+    why = (news.get("why") if news else SETUP_WORDS.get((t or {}).get(
+        "setup"), "")) or ""
+    row = {"sym": sym, "call": "BUY", "why": why[:80], "reasons": reasons,
+           "group": "outside", "kind": kind, "strength": strength,
+           "name": name, "price": (news or {}).get("price") or (t or {}).get(
+               "entry")}
+    if news:
+        row.update(title=news.get("title", ""), link=news.get("link", ""),
+                   source=news.get("source", ""))
+    else:
+        row.update(title="", link="", source="Technical scan of the "
+                   "NIFTY 500")
+    if t and t.get("setup"):
+        row.update(entry=t["entry"], target=t["target"], stop=t["stop"],
+                   setup=t["setup"], techAt=t["day"],
+                   riskPct=t["riskPct"], rewardPct=t["rewardPct"])
+    elif t:
+        row["techAt"] = t["day"]
+    return row
+
+
+def _pick_opps(pool, mine):
+    """20.24: opportunities outside his lists - the technical scan of the
+    NIFTY 500 and the news (Gemini, Indian headlines only), joined: a share
+    in both comes first. Each line carries its reasons and, where the chart
+    gives a clean setup, an entry, a stop and a target (twice the risk)."""
+    notes = []
+    try:
+        tech, terr = m24_scan(mine)
+    except Exception as e:
+        tech, terr = [], str(e)[:80]
+    if terr:
+        notes.append("technical scan: " + terr)
+    local = [it for it in (NEWS.get("items") or []) if it.get("title")]
+    news = []
+    if GEMINI.get("key"):
+        try:
+            news = _pick_outside(local, mine)
+        except Exception as e:
+            notes.append("news: " + str(e)[:80])
+    else:
+        notes.append("news: needs Gemini (Ask panel -> key)")
+    by_tech = {r["sym"]: r for r in tech}
+    rows, used = [], set()
+    for n in news:
+        if n.get("kind") == "market":
+            continue
+        s = n["sym"]
+        t = by_tech.get(s, {}).get("tech")
+        if t is None:
+            try:
+                t = m24_tech(s, n.get("price"))
+            except Exception:
+                t = None
+        rows.append(_m24_opp_row(s, t, news=n))
+        used.add(s)
+    for r in tech[:8]:
+        if r["sym"] in used:
+            continue
+        rows.append(_m24_opp_row(r["sym"], r["tech"], name=r["name"]))
+        used.add(r["sym"])
+    order = {"both": 0, "tech": 1, "news": 2}
+    rows.sort(key=lambda r: (order[r["kind"]], -((by_tech.get(r["sym"]) or
+                                                  {}).get("score") or 0)))
+    PICKS["oppNote"] = "; ".join(notes)
+    return rows[:12]
+
+
+def picks_opp_refresh():
+    """'Scan again' in the box: only the opportunities are made afresh and
+    put in place of the morning's, the rest of the day's picks kept."""
+    if PICKS.get("oppRunning"):
+        return
+    PICKS["oppRunning"] = True
+    try:
+        d = picks_read()
+        if d.get("day") != datetime.date.today().isoformat():
+            return
+        blank, held = _pick_groups()
+        st = load_state()
+        mine = set(str(s).upper() for s in held + blank)
+        mine |= set(str(s).upper() for s in (st.get("watchlist") or []))
+        mine |= my_symbols(st)
+        pool = [it for it in (NEWS.get("items") or []) if it.get("title")]
+        opp = _pick_opps(pool, mine)
+        keep = [r for r in d.get("rows") or [] if not (
+            r.get("group") == "outside" and r.get("kind") != "market")]
+        d["rows"] = keep + opp
+        d["oppAt"] = time.strftime("%H:%M")
+        _write_json(PICKS_FILE, d)
+        try:
+            picks_archive(picks_read())
+        except Exception:
+            pass
+    finally:
+        PICKS["oppRunning"] = False
+
+
+def _pick_window():
+    """How far back the morning's news is read: 24 hours, or back to the
+    morning of the last trading day when the market was shut in between
+    (a Monday reads Friday's news too)."""
+    now = datetime.datetime.now()
+    prev = prior_trading_day(now.date())
+    start = datetime.datetime.combine(prev, datetime.time(9, 0))
+    return max(24.0, (now - start).total_seconds() / 3600.0)
+
+
+def _m24_levels(x, day):
+    """Past tab: for a pick with a target and a stop, which came first in
+    the daily highs and lows since the day it was made."""
+    if not (x.get("target") and x.get("stop")):
+        return
+    b = [r for r in m24_bars(x["sym"]) if r[0] > day] if re.fullmatch(
+        r"[A-Z0-9&-]{1,20}", x.get("sym") or "") else []
+    x["levels"] = "open"
+    for r in b:
+        hit_t, hit_s = r[2] >= x["target"], r[3] <= x["stop"]
+        if hit_s:
+            x["levels"] = "stop hit %s" % r[0]
+            break
+        if hit_t:
+            x["levels"] = "target reached %s" % r[0]
+            break
+
+
+# ---- TV calls: the name in the call must be the company of the symbol ----
+M24_NAMES = {"at": 0, "map": {}}
+
+
+def m24_names():
+    if time.time() - M24_NAMES["at"] < 86400 and M24_NAMES["map"]:
+        return M24_NAMES["map"]
+    mp = {}
+    try:
+        with open(os.path.join(DATA_DIR, "nse_shares.csv"), encoding="utf-8",
+                  errors="replace") as f:
+            for r in csv.reader(f):
+                if len(r) > 1 and r[0] != "SYMBOL":
+                    mp[r[0].strip().upper()] = r[1].strip()
+    except OSError:
+        pass
+    M24_NAMES.update(at=time.time(), map=mp)
+    return mp
+
+
+def m24_full(sym, text):
+    """Trendlyne cuts long company names ("Aditya Birla Sun Life A...");
+    then the full name from NSE's list of shares (a "%" or "(... Cr)"
+    after it is kept)."""
+    t = str(text or "")
+    m = re.search(r"\s*(?:-?[\d.]+\s*%|\([^()]*\))\s*$", t)
+    tail = m.group(0) if m else ""
+    head = t[:len(t) - len(tail)].rstrip()
+    if head.endswith(("...", "\u2026")):
+        # not in NSE's main list (an SME share): its symbol, not half a name
+        full = m24_names().get(str(sym or "").upper()) or \
+            str(sym or "").upper()
+        if full:
+            return full + (" " + tail.strip() if tail else "")
+    return t
+
+
+def m24_need(words):
+    """A company's name as the papers write it: its words up to and with the
+    first one that is not a group's ("aditya birla capital", "tata
+    consumer", "infosys")."""
+    k = 1
+    while k < len(words) and k < 3 and words[k - 1] in NAME_GENERIC:
+        k += 1
+    return " ".join(words[:k])
+
+
+def m24_name_ok(sym, title):
+    """The headline names this company: its ticker, or its name (two words
+    when the first is a group's - "Jio" is not Reliance Industries)."""
+    title = str(title or "")
+    if re.search(r"(?<![A-Za-z0-9])" + re.escape(sym) + r"(?![A-Za-z0-9])",
+                 title, 0 if len(sym) <= 4 else re.I):
+        return True
+    co = m24_names().get(sym) or ""
+    terms, nm = share_terms(sym)
+    for x in terms:
+        if x != sym and re.search(r"(?<![A-Za-z])" + re.escape(x) +
+                                  r"(?![A-Za-z])", title, re.I):
+            return True
+    words = _co_norm(co or nm).split()
+    if not words:
+        return False
+    need = m24_need(words)
+    return len(need) >= 3 and bool(re.search(
+        r"(?<![a-z0-9])" + re.escape(need) + r"(?![a-z0-9])",
+        _co_norm(title)))
+
+
+# ---- the TV-call scorecard ----
+def mkt_tvscore():
+    def make():
+        d = _read_json(TVCALL_FILE, {"calls": []})
+        calls = [c for c in d.get("calls") or [] if c.get("sym")]
+        syms = sorted({c["sym"] for c in calls})
+        bars = {}
+
+        def one(s):
+            bars[s] = m24_bars(s)
+        ts = []
+        for s in syms[:200]:
+            t = threading.Thread(target=one, args=(s,), daemon=True)
+            t.start()
+            ts.append(t)
+            if len(ts) >= 6:
+                ts.pop(0).join(30)
+        for t in ts:
+            t.join(30)
+        out = []
+        for c in calls:
+            b = bars.get(c["sym"]) or []
+            when = datetime.datetime.fromtimestamp(c.get("ts") or 0)
+            cday = when.date().isoformat()
+            after_close = when.time() >= datetime.time(15, 30)
+            before = [r for r in b if r[0] < cday or (after_close and
+                                                       r[0] == cday)]
+            since = [r for r in b if r[0] > cday or (not after_close and
+                                                      r[0] == cday)]
+            p0 = c.get("price") or (before[-1][4] if before else None)
+            dr = 1 if c.get("call") == "BUY" else -1
+            x = {"sym": c["sym"], "call": c.get("call"),
+                 "analyst": c.get("analyst") or "(not named)",
+                 "channel": c.get("channel") or "(not named)",
+                 "at": c.get("at"), "day": cday, "p0": p0,
+                 "p0From": "stated" if c.get("price") else "close before",
+                 "target": c.get("target"), "stop": c.get("stop"),
+                 "result": "", "move": None, "last": None, "lastDay": "",
+                 "title": c.get("title"), "link": c.get("link")}
+            if not b or not p0:
+                x["result"] = "no price"
+                out.append(x)
+                continue
+            if not m24_fresh(b):
+                x["result"] = "could not fetch the latest"
+                out.append(x)
+                continue
+            for r in since:
+                th = c.get("target") and ((r[2] >= c["target"]) if dr > 0
+                                          else (r[3] <= c["target"]))
+                sh = c.get("stop") and ((r[3] <= c["stop"]) if dr > 0
+                                        else (r[2] >= c["stop"]))
+                if sh:
+                    x["result"] = "stop " + r[0]
+                    break
+                if th:
+                    x["result"] = "target " + r[0]
+                    break
+            x["last"], x["lastDay"] = b[-1][4], b[-1][0]
+            x["move"] = round((b[-1][4] / p0 - 1) * 100 * dr, 2) if since \
+                else None
+            out.append(x)
+
+        def group(key):
+            by = {}
+            for x in out:
+                g = by.setdefault(x[key], {"name": x[key], "calls": 0,
+                                           "withTarget": 0, "hit": 0,
+                                           "stopped": 0, "moves": []})
+                g["calls"] += 1
+                if x.get("target"):
+                    g["withTarget"] += 1
+                if x["result"].startswith("target"):
+                    g["hit"] += 1
+                if x["result"].startswith("stop"):
+                    g["stopped"] += 1
+                if x["move"] is not None:
+                    g["moves"].append(x["move"])
+            rows = []
+            for g in by.values():
+                mv = g.pop("moves")
+                g["avgMove"] = round(sum(mv) / len(mv), 2) if mv else None
+                g["priced"] = len(mv)
+                g["hitPct"] = round(g["hit"] * 100.0 / g["withTarget"], 1) \
+                    if g["withTarget"] else None
+                rows.append(g)
+            rows.sort(key=lambda g: (-g["calls"], g["name"]))
+            return rows
+        out.sort(key=lambda x: x["day"], reverse=True)
+        return {"ok": True, "analysts": group("analyst"),
+                "channels": group("channel"), "calls": out[:300],
+                "since": min((x["day"] for x in out), default=""),
+                "count": len(out)}
+    return _mkt_cached("tvscore", 1800, make)
+
+
+# ---- bulk and block deals: one line per trade ----
+def m24_trades(rows):
+    """NSE lists a trade in both the bulk and the block list, and each side
+    on its own line: one line per (day, share, quantity, price), with its
+    buyers and sellers and both kinds."""
+    by = {}
+    for r in rows or []:
+        k = (r.get("date"), r.get("sym"), r.get("qty"), r.get("price"))
+        t = by.setdefault(k, {"date": r.get("date"), "sym": r.get("sym"),
+                              "name": r.get("name"), "qty": r.get("qty"),
+                              "price": r.get("price"), "kinds": [],
+                              "buyers": [], "sellers": [],
+                              "mine": r.get("mine")})
+        if r.get("kind") not in t["kinds"]:
+            t["kinds"].append(r.get("kind"))
+        lst = t["buyers"] if str(r.get("side") or "").upper().startswith(
+            "B") else t["sellers"]
+        who = str(r.get("who") or "").strip()
+        if who and who not in lst:
+            lst.append(who)
+    out = []
+    for t in by.values():
+        t["n"] = max(1, len(t["buyers"]), len(t["sellers"]))
+        t["value"] = (t["qty"] or 0) * (t["price"] or 0) * t["n"]
+        t["kinds"].sort()
+        out.append(t)
+    out.sort(key=lambda t: (t["date"] or "", t["value"]), reverse=True)
+    return out
+
+
+# ---- FII / DII holding by quarter in his shares (Screener) ----
+INSTQ_FILE = os.path.join(DATA_DIR, "instq.json")
+INSTQ = {"busy": False, "data": None, "lock": threading.Lock()}
+
+
+def _instq_data():
+    with INSTQ["lock"]:
+        if INSTQ["data"] is None:
+            d = _read_json(INSTQ_FILE, {})
+            INSTQ["data"] = d if isinstance(d, dict) else {}
+        return INSTQ["data"]
+
+
+def _instq_from(shp):
+    if not shp or not shp.get("heads"):
+        return None
+    out = {"q": shp["heads"]}
+    for key, names in (("fii", ("FIIs", "FII")), ("dii", ("DIIs", "DII")),
+                       ("prom", ("Promoters",)), ("pub", ("Public",))):
+        r = next((r for r in shp.get("rows") or [] if r and r[0] in names),
+                 None)
+        out[key] = [_sn(x) for x in r[1:]] if r else []
+    return out if out["fii"] or out["dii"] else None
+
+
+def _instq_read(sym):
+    hit = COMPANY_CACHE.get(sym)
+    if hit and time.time() - hit[0] < 6 * 3600:
+        got = _instq_from(((hit[1] or {}).get("scr") or {}).get(
+            "shareholding"))
+        if got:
+            return got, ""
+    err = ""
+    for tail in ("consolidated/", ""):
+        try:
+            raw = _tt_get("https://www.screener.in/company/%s/%s" %
+                          (Q(sym), tail), timeout=20)
+        except Exception as e:
+            err = str(e)[:60]
+            continue
+        got = _instq_from(_scr_table(raw, "quarterly-shp", 8))
+        if got:
+            return got, ""
+        err = "no shareholding table"
+    return None, err or "not found"
+
+
+def _instq_worker(syms):
+    # pylint: disable=E1136,E1137  (a store is a dict once read; pylint only sees its first value, None)
+    try:
+        data = _instq_data()
+        for s in syms:
+            if not STATS.get("running", True):
+                break
+            got, err = _instq_read(s)
+            with INSTQ["lock"]:
+                if got:
+                    data[s] = dict(got, at=time.time(),
+                                   read=time.strftime("%Y-%m-%d"))
+                else:
+                    old = data.get(s) or {}
+                    data[s] = dict(old, err=err, tried=time.time())
+            time.sleep(2.5)
+        with INSTQ["lock"]:
+            _write_json(INSTQ_FILE, data)
+    finally:
+        INSTQ["busy"] = False
+
+
+def instq_get(syms):
+    """{sym: {q, fii, dii, prom, pub, read}} for the shares asked; those
+    missing or more than 5 days old are read in the background, one page
+    every 2.5 seconds (the shareholding is filed once a quarter)."""
+    data = _instq_data()
+    now = time.time()
+    need = [s for s in syms if re.fullmatch(r"[A-Z0-9&_-]{1,20}", s) and (
+        now - (data.get(s) or {}).get("at", 0) > 5 * 86400) and
+        now - (data.get(s) or {}).get("tried", 0) > 6 * 3600]
+    if need and not INSTQ["busy"]:
+        INSTQ["busy"] = True
+        threading.Thread(target=_instq_worker, args=(need[:200],),
+                         daemon=True).start()
+    out = {}
+    for s in syms:
+        x = data.get(s)
+        if x and x.get("q"):
+            out[s] = {k: x.get(k) for k in ("q", "fii", "dii", "prom", "pub",
+                                             "read")}
+    return {"ok": True, "rows": out, "pending": len(need),
+            "busy": INSTQ["busy"]}
+
+
+def mkt_instq():
+    st = load_state()
+    mine = sorted(my_symbols(st))
+    held = held_symbols(st)
+    d = instq_get(mine)
+    rows = []
+    for s in mine:
+        x = d["rows"].get(s)
+        if not x:
+            continue
+        rows.append(dict(x, sym=s, held=s in held))
+    return {"ok": True, "rows": rows, "pending": d["pending"],
+            "busy": d["busy"], "watching": len(mine),
+            "source": "Screener.in, from the shareholding pattern each "
+                      "company files every quarter"}
+
+
+# ---- the big investors: what changed this quarter (Trendlyne) ----
+STARS_FILE = os.path.join(DATA_DIR, "stars_detail.json")
+STARSD = {"busy": False, "data": None}
+
+
+def _stars_parse(raw):
+    """One investor's page: every holding with its % by quarter."""
+    heads = re.findall(r"<th[^>]*>\s*([A-Z][a-z]{2} \d{4})\s+(?:Holding )?%"
+                       r"\s*</th>", raw)
+    out = []
+    for m in re.finditer(r'class="nolb stockrow"[^>]*href="https://trendlyne'
+                         r'\.com/equity/share-holding/\d+/([^/"]+)/[^"]*"'
+                         r'[^>]*>(.*?)</a>', raw, re.S):
+        seg = raw[m.end():m.end() + 6000]
+        cut = seg.find('class ="cen"')
+        seg = seg[:cut if cut > 0 else 3000]
+        cells = [_txt(x) for x in re.findall(r"<td[^>]*>(.*?)</td>", seg,
+                                             re.S)]
+        if len(cells) < 5:
+            continue
+        pcts = [_sn(x) if "%" in x or re.fullmatch(r"-?[\d.]+", x) else None
+                for x in cells[3:]]
+        if any(o["sym"] == m.group(1).upper() for o in out):
+            continue                 # the hidden detail table under the row
+        out.append({"sym": m.group(1).upper(), "name": m24_full(m.group(1).upper(),
+                                                _txt(m.group(2)))[:90],
+                    "value": cells[0], "chg": _sn(cells[2]),
+                    "now": pcts[0] if pcts else None,
+                    "prev": pcts[1] if len(pcts) > 1 else None})
+    return {"q": heads[:2], "rows": out}
+
+
+def _stars_worker(urls):
+    # pylint: disable=E1136,E1137  (a store is a dict once read; pylint only sees its first value, None)
+    try:
+        data = STARSD["data"]
+        for u in urls:
+            if not STATS.get("running", True):
+                break
+            try:
+                got = _stars_parse(_tt_get(u, timeout=25))
+                if got["rows"]:
+                    data[u] = dict(got, at=time.time())
+                else:
+                    data.setdefault(u, {})["tried"] = time.time()
+            except Exception:
+                data.setdefault(u, {})["tried"] = time.time()
+            time.sleep(2.0)
+        _write_json(STARS_FILE, data)
+    finally:
+        STARSD["busy"] = False
+
+
+def mkt_stars2():
+    """The superstar list, each investor's changes this quarter first:
+    new buys, stakes raised, stakes cut, and holdings that left the list
+    (sold, or now under 1% - below that no filing names the holder)."""
+    d = mkt_stars()
+    shp = mkt_bigholders()
+    if not d.get("ok"):
+        # Trendlyne asks for a captcha now: the holders filed with NSE alone
+        return dict(shp, kind="shp", starsError=d.get("error") or
+                    "could not fetch the latest")
+    if STARSD["data"] is None:
+        x = _read_json(STARS_FILE, {})
+        STARSD["data"] = x if isinstance(x, dict) else {}
+    data = STARSD["data"]
+    now = time.time()
+    need = [r["url"] for r in d["rows"] if r.get("url") and
+            now - (data.get(r["url"]) or {}).get("at", 0) > 86400 and
+            now - (data.get(r["url"]) or {}).get("tried", 0) > 6 * 3600]
+    if need and not STARSD["busy"]:
+        STARSD["busy"] = True
+        threading.Thread(target=_stars_worker, args=(need,),
+                         daemon=True).start()
+    mine = my_symbols()
+    rows = []
+    for r in d["rows"]:
+        x = dict(r)
+        det = data.get(r.get("url")) or {}
+        if det.get("rows"):
+            ch = {"new": [], "more": [], "less": [], "exit": []}
+            for h in det["rows"]:
+                h = dict(h, mine=h["sym"] in mine,
+                         name=m24_full(h["sym"], h.get("name")))
+                if h["now"] and h["prev"]:
+                    h["chg"] = round(h["now"] - h["prev"], 2)
+                if h["now"] and not h["prev"] and h["chg"] == 0:
+                    pass         # Trendlyne: no change - the quarter before not filed
+                elif h["now"] and not h["prev"]:
+                    ch["new"].append(h)
+                elif h["now"] and h["prev"] and h["chg"] > 0:
+                    ch["more"].append(h)
+                elif h["now"] and h["prev"] and h["chg"] < 0:
+                    ch["less"].append(h)
+                elif not h["now"] and h["prev"]:
+                    ch["exit"].append(h)
+            x["changes"] = ch
+            x["quarters"] = det.get("q") or []
+            x["detailRead"] = time.strftime("%d %b %H:%M", time.localtime(
+                det.get("at", 0)))
+        # names Trendlyne cut ("Intellect Design Ar...") in full, also in
+        # what was read and kept before this fix
+        for k in ("bought", "sold", "top"):
+            if isinstance(x.get(k), list):
+                x[k] = [dict(h, text=m24_full(h.get("sym"), h.get("text")))
+                        if isinstance(h, dict) else h for h in x[k]]
+        rows.append(x)
+    return dict(d, rows=rows, detailBusy=STARSD["busy"],
+                detailPending=len(need), shp=shp)
+
+
+# ---- 20.24: the big holders of a share, from the shareholding pattern
+# the company itself files with NSE every quarter (every holder of 1% or
+# more is named in it, with the shares held). Trendlyne's well-known
+# investor pages now answer with a captcha (HTTP 405), so this is where the
+# "Big investors" of a share come from. Read in the background, one NSE
+# call every 2 seconds; a filing is read once, the list of filings once a
+# day.
+SHPH_FILE = os.path.join(DATA_DIR, "shp_holders.json")
+SHPH = {"busy": False, "data": None, "lock": threading.Lock()}
+SHPH_KIND = ((r"MutualFund", "Mutual fund"),
+             (r"Insurance", "Insurance company"),
+             (r"ForeignPortfolio|InstitutionsForeign|ForeignInstitution",
+              "Foreign investor (FPI)"),
+             (r"AlternativeInvestment", "Alternative investment fund"),
+             (r"Bank", "Bank"), (r"Pension|ProvidentFund", "Pension fund"),
+             (r"SovereignWealth", "Sovereign wealth fund"),
+             (r"IndividualsOrHUF|Individual", "Individual"),
+             (r"OtherForeign|ForeignCompan|ForeignNational",
+              "Foreign holder"))
+SHPH_Q_END = ((3, 31), (6, 30), (9, 30), (12, 31))
+
+
+def _shph_parse(raw):
+    """Every holder named in one shareholding-pattern XBRL file."""
+    def val(tag, c):
+        m = re.search(r'<[\w-]+:%s\s[^>]*contextRef="%s"[^>]*>([^<]*)<' %
+                      (tag, re.escape(c)), raw)
+        return to_number(m.group(1)) if m else None
+    tot = [to_number(x) for x in re.findall(
+        r'<[\w-]+:NumberOfFullyPaidUpEquityShares\s[^>]*>([^<]*)<', raw)]
+    tot = max([x for x in tot if x] or [0])
+    out = []
+    for m in re.finditer(r'<[\w-]+:NameOfTheShareholder\s[^>]*contextRef="'
+                         r'D_([^"]+)"[^>]*>(.*?)</[\w-]+:NameOfTheShareholder'
+                         r'>', raw, re.S):
+        c = m.group(1)
+        name = re.sub(r"\s+", " ", html_lib.unescape(m.group(2))).strip()
+        shares = val("NumberOfFullyPaidUpEquityShares", c) or \
+            val("NumberOfShares", c)
+        frac = val("ShareholdingAsAPercentageOfTotalNumberOfShares", c)
+        if not name or (shares is None and frac is None):
+            continue
+        # the % from the shares and the company's total, else as filed
+        pct = round(shares / tot * 100, 2) if shares and tot else \
+            round(frac * 100, 2) if frac is not None and frac <= 1 else None
+        if not pct or pct <= 0:          # a category line with nothing in it
+            continue
+        cat = re.sub(r"_Context\w*$", "", c)
+        kind = next((k for p, k in SHPH_KIND if re.search(p, cat)), "Other")
+        prom = bool(re.search(r'TypeOfPromoterShareholding\s[^>]*contextRef='
+                              r'"D_%s"' % re.escape(c), raw))
+        out.append({"name": name[:80], "pct": pct, "shares": shares,
+                    "kind": kind, "promoter": prom})
+    return out
+
+
+def _shph_filings(sym):
+    """The two latest quarter-end filings: [(date, xbrl url)], newest first
+    (a revised filing of a quarter replaces the first one)."""
+    data, err = SESSION.fetch(
+        "https://www.nseindia.com/api/corporate-share-holdings-master?"
+        "index=equities&symbol=" + Q(sym),
+        "https://www.nseindia.com/companies-listing/corporate-filings-"
+        "shareholding-pattern", timeout=20)
+    if not isinstance(data, list):
+        return None, err or "no answer from NSE"
+    got = {}
+    for r in data:
+        if str(r.get("symbol") or "").upper() != sym or not r.get("xbrl"):
+            continue
+        try:
+            d = datetime.datetime.strptime(str(r.get("date")), "%d-%b-%Y")
+            b = datetime.datetime.strptime(str(r.get("broadcastDate"))[:11],
+                                           "%d-%b-%Y")
+        except ValueError:
+            continue
+        if (d.month, d.day) not in SHPH_Q_END:
+            continue
+        k = d.date().isoformat()
+        if k not in got or b > got[k][0]:
+            got[k] = (b, str(r["xbrl"]))
+    return [(k, got[k][1]) for k in sorted(got, reverse=True)[:2]], ""
+
+
+def _shph_read(sym, old):
+    fl, err = _shph_filings(sym)
+    if fl is None:
+        return None, err
+    if not fl:
+        return {"q": [], "url": [], "now": [], "prev": None}, ""
+    x = {"q": [d for d, _u in fl], "url": [u for _d, u in fl]}
+    for i, part in enumerate(("now", "prev")):
+        if i >= len(fl):
+            x[part] = None
+            continue
+        if old and fl[i][1] in (old.get("url") or []):
+            j = old["url"].index(fl[i][1])
+            x[part] = old.get(("now", "prev")[j])
+            if x[part] is not None:
+                continue
+        time.sleep(1.0)
+        try:
+            x[part] = _shph_parse(_tt_get(fl[i][1], timeout=30))
+        except Exception as e:
+            return None, "the filing could not be read (%s)" % str(e)[:50]
+    return x, ""
+
+
+def _shph_data():
+    with SHPH["lock"]:
+        if SHPH["data"] is None:
+            d = _read_json(SHPH_FILE, {})
+            SHPH["data"] = d if isinstance(d, dict) else {}
+        return SHPH["data"]
+
+
+def _shph_worker(syms):
+    # pylint: disable=E1136,E1137  (a store is a dict once read; pylint only sees its first value, None)
+    try:
+        data = _shph_data()
+        for i, s in enumerate(syms):
+            if not STATS.get("running", True):
+                break
+            old = data.get(s) or {}
+            got, err = _shph_read(s, old)
+            with SHPH["lock"]:
+                if got is not None:
+                    data[s] = dict(got, at=time.time())
+                else:
+                    data[s] = dict(old, err=err, tried=time.time())
+            if i % 10 == 9:
+                with SHPH["lock"]:
+                    _write_json(SHPH_FILE, data)
+            time.sleep(2.0)
+        with SHPH["lock"]:
+            _write_json(SHPH_FILE, data)
+    finally:
+        SHPH["busy"] = False
+
+
+def shph_get(syms):
+    """{sym: filed holders} for the shares asked; those not checked today
+    are read in the background."""
+    # pylint: disable=E1136,E1137  (a store is a dict once read; pylint only sees its first value, None)
+    data = _shph_data()
+    now = time.time()
+    need = [s for s in syms if re.fullmatch(r"[A-Z0-9&_-]{1,20}", s) and
+            now - (data.get(s) or {}).get("at", 0) > 86400 and
+            now - (data.get(s) or {}).get("tried", 0) > 3 * 3600]
+    if need and not SHPH["busy"]:
+        SHPH["busy"] = True
+        threading.Thread(target=_shph_worker, args=(need[:200],),
+                         daemon=True).start()
+    return {s: data[s] for s in syms if (data.get(s) or {}).get("now")
+            is not None}, need
+
+
+def _m24_close(sym):
+    """The share's latest close in the NSE day files read so far."""
+    for k in sorted(M24_DELIV, reverse=True):
+        mp = M24_DELIV.get(k) or {}
+        if mp.get(sym) and mp[sym][3]:
+            return mp[sym][3], k
+    return None, None
+
+
+def _shph_key(n):
+    n = re.sub(r"\b(LIMITED|LTD|PRIVATE|PVT|THE|CO|COMPANY|INC|PLC)\b", " ",
+               str(n).upper().replace("&", " AND "))
+    return re.sub(r"[^A-Z0-9]", "", n)
+
+
+def shph_investors(sym, x):
+    """The holders of 1% or more (not the promoters) in the latest filing
+    against the one before: new / increased / reduced / same, and those
+    no longer named (sold, or now under 1%) as sold. None if not read."""
+    if not x or x.get("now") is None:
+        return None
+    q = x.get("q") or []
+    qn = datetime.date.fromisoformat(q[0]).strftime("%b %Y") if q else ""
+    close, _cd = _m24_close(sym)
+    now = [h for h in x["now"] if not h.get("promoter")]
+    prev = None if x.get("prev") is None else \
+        [h for h in x["prev"] if not h.get("promoter")]
+    pmap = {}
+    for h in prev or []:
+        pmap.setdefault(_shph_key(h["name"]), h)
+    out, seen = [], set()
+    for h in now:
+        k = _shph_key(h["name"])
+        if k in seen:
+            continue
+        seen.add(k)
+        p = pmap.get(k)
+        if prev is None:
+            ch = None                    # the quarter before was not filed
+        elif not p:
+            ch = "new"
+        else:
+            if h.get("shares") and p.get("shares"):
+                dlt = h["shares"] - p["shares"]
+            else:
+                dlt = round(h["pct"] - p["pct"], 2)
+            ch = "increased" if dlt > 0 else "reduced" if dlt < 0 else "same"
+        out.append({"name": h["name"], "holdingPct": h["pct"],
+                    "prevPct": p["pct"] if p else None,
+                    "shares": h.get("shares"),
+                    "prevShares": p.get("shares") if p else None,
+                    "value": round(h["shares"] * close) if close and
+                    h.get("shares") else None,
+                    "change": ch, "quarter": qn, "kind": h.get("kind")})
+    for k, p in pmap.items():
+        if k not in seen:
+            out.append({"name": p["name"], "holdingPct": None,
+                        "prevPct": p["pct"], "shares": None,
+                        "prevShares": p.get("shares"), "value": None,
+                        "change": "sold", "quarter": qn,
+                        "kind": p.get("kind")})
+    order = {"new": 0, "increased": 1, "reduced": 2, "sold": 3, "same": 4,
+             None: 5}
+    out.sort(key=lambda b: (order[b["change"]], -(b["holdingPct"] or
+                                                  b["prevPct"] or 0)))
+    return out
+
+
+def mkt_bigholders():
+    """Every holder of 1% or more in his shares, this quarter against the
+    one before - changes first."""
+    st = load_state()
+    mine = sorted(my_symbols(st))
+    held = held_symbols(st)
+    got, need = shph_get(mine)
+    if not M24_DELIV:
+        try:
+            _m24_bhav(prior_trading_day(datetime.date.today()))
+        except Exception:
+            pass
+    rows = []
+    for s in mine:
+        x = got.get(s)
+        if not x:
+            continue
+        q = x.get("q") or []
+        rows.append({"sym": s, "held": s in held,
+                     "investors": shph_investors(s, x) or [],
+                     "q": q[0] if q else None,
+                     "qPrev": q[1] if len(q) > 1 else None})
+    data = _shph_data()
+    errs = sorted(s for s in mine if (data.get(s) or {}).get("err") and
+                  s not in got)
+    return {"ok": True, "rows": rows, "watching": len(mine),
+            "pending": len(need), "busy": SHPH["busy"], "notRead": errs[:40],
+            "source": "NSE - the shareholding pattern each company files "
+                      "every quarter (holders of 1% or more are named)"}
+
+
+# ---- events AHEAD in his shares ----
+AHEAD = {"at": 0, "out": None, "busy": False}
+AHEAD_HOT = re.compile(
+    r"offer for sale|\bOFS\b|qualified institution|\bQIP\b|fund[\s-]?raising|"
+    r"rais(e|es|ing) (of )?(funds|capital)|preferential (issue|allotment|basis)|rights issue|"
+    r"block deal|stake sale|sell(s|ing)? (its |their |a )?(\d+(\.\d+)?% )?"
+    r"stake|offload|pare stake|trim stake|promoters? (to )?sell",
+    re.I)
+AHEAD_NEWS_Q = ["block deal likely when:3d", "stake sale via block deal "
+                "when:3d", "promoter to sell stake when:3d", "offer for sale "
+                "OFS floor price when:3d", "QIP launch floor price when:3d",
+                "board to consider fund raising QIP when:3d"]
+
+
+AHEAD_OTHER_CO = re.compile(r"subsidiar|associate compan|investee|initial "
+                            r"public offer|\bipo\b|joint venture", re.I)
+AHEAD_SOON = re.compile(r"likely to|to sell|to offload|plans?|may |set to|"
+                        r"proposes?|launch|floor price|to raise|to consider|"
+                        r"approv\w*|opens?|board nod|in-principle|seeks?",
+                        re.I)
+AHEAD_NO_TICKER = {"BSE", "NSE", "MCX", "IEX", "CDSL"}
+AHEAD_LISTY = re.compile(r"stocks? to watch|stocks in (the )?news|buzzing|top "
+                         r"stocks|live updates|market live|stocks in focus|"
+                         r"\d+ stocks", re.I)
+
+
+def _ahead_near(t, term):
+    """The company is named next to the sale / issue words (within 60
+    letters) - in "Fortis deal and AU Bank QIP" the QIP is AU Bank's."""
+    if AHEAD_LISTY.search(t):
+        return False
+    hot = [m.start() for m in AHEAD_HOT.finditer(t)]
+    for m in re.finditer(r"(?<![A-Za-z0-9])" + re.escape(term) +
+                         r"(?![A-Za-z0-9])", t, re.I if term.lower() == term
+                         or " " in term else 0):
+        if any(abs(h - m.start()) <= 60 for h in hot):
+            return True
+    return False
+
+
+def _ahead_kind(text):
+    t = text.lower()
+    if AHEAD_OTHER_CO.search(t):
+        return "", ""        # a stake in another company, not his share
+    if re.search(r"offer for sale|\bofs\b", t):
+        return "OFS (promoter selling)", "supply"
+    if re.search(r"block deal|stake sale|sells? .{0,12}stake|offload|pare|"
+                 r"trim|promoters? (to )?sell|divest", t):
+        return "Stake sale / block deal", "supply"
+    if re.search(r"qualified institution|\bqip\b", t):
+        return "QIP (new shares to institutions)", "dilution"
+    if re.search(r"preferential", t):
+        return "Preferential issue", "dilution"
+    if re.search(r"rights issue", t):
+        return "Rights issue", "dilution"
+    if re.search(r"fund[\s-]?raising|rais(e|es|ing) (of )?(funds|capital)", t):
+        return "Fund raising", "dilution"
+    return "", ""
+
+
+def _ahead_make():
+    st = load_state()
+    mine = my_symbols(st)
+    held = held_symbols(st)
+    today = datetime.date.today()
+    rows, errs = [], []
+
+    def add(sym, kind, cls, when, what, src, link="", filed=""):
+        rid = "|".join([sym, kind, when or filed or "", what[:60]])
+        rows.append({"id": rid, "sym": sym, "kind": kind, "cls": cls,
+                     "when": when or "", "what": what[:300], "src": src,
+                     "link": link or "", "filed": filed or "",
+                     "held": sym in held,
+                     "days": (datetime.date.fromisoformat(when) - today).days
+                     if when else None})
+    # 1. dated corporate actions and results (the Corporate actions feed)
+    try:
+        for r in fetch_corp_actions() or []:
+            s = str(r.get("symbol") or "").upper()
+            ex = r.get("exIso") or ""
+            if s not in mine or (ex and ex < today.isoformat()):
+                continue
+            k = r.get("kind") or ""
+            if s in mine and not ex and k != "Results" and \
+                    (r.get("announced") or "")[:10] >= (
+                        today - datetime.timedelta(days=30)).isoformat():
+                add(s, "%s - announced, date to come" % k, "money", "",
+                    "%s%s" % (r.get("purpose") or k, " · " + r["value"]
+                              if r.get("value") else ""), "NSE filing",
+                    r.get("link"), (r.get("announced") or "")[:10])
+                continue
+            if not ex:
+                continue
+            if k == "Results":
+                add(s, "Results", "date", ex, r.get("purpose") or
+                    "Board meeting for the quarter's results", "NSE board "
+                    "meetings", r.get("link"))
+            else:
+                add(s, "%s - ex-date" % k, "money", ex, "%s%s%s" % (
+                    r.get("purpose") or k, " · record date " + r["recDate"]
+                    if r.get("recDate") else "", " · " + r["value"]
+                    if r.get("value") else ""), "NSE corporate actions",
+                    r.get("link"))
+    except Exception as e:
+        errs.append("corporate actions: %s" % str(e)[:60])
+    # 2. every board meeting NSE lists for the next 45 days
+    url = ("https://www.nseindia.com/api/corporate-board-meetings?index="
+           "equities&from_date=%s&to_date=%s" % (
+               today.strftime("%d-%m-%Y"),
+               (today + datetime.timedelta(days=45)).strftime("%d-%m-%Y")))
+    data, err = SESSION.fetch(url, "https://www.nseindia.com/companies-"
+                              "listing/corporate-filings-board-meetings",
+                              timeout=40)
+    if isinstance(data, list):
+        have = {(r["sym"], r["when"]) for r in rows if r["kind"] == "Results"}
+        for r in data:
+            s = str(r.get("bm_symbol") or "").upper()
+            if s not in mine:
+                continue
+            when = _isodate(r.get("bm_date") or "")
+            if not when or when < today.isoformat():
+                continue
+            purpose = str(r.get("bm_purpose") or "")
+            desc = re.sub(r"^.{0,120}?has informed the Exchange about ", "",
+                          str(r.get("bm_desc") or ""), flags=re.I)
+            k, cls = _ahead_kind(purpose + " " + desc)
+            if not k and (s, when) in have:
+                continue                       # the results row says it
+            add(s, "Board meeting: " + (k or purpose or "other business"),
+                cls or "date", when, desc or purpose, "NSE board meetings",
+                r.get("attachment") or "")
+    else:
+        errs.append("board meetings: %s" % (err or "NSE sent nothing"))
+    # 3. filings of the last 10 days: OFS, QIP, preferential, rights, fund
+    # raising, stake sales
+    url = ("https://www.nseindia.com/api/corporate-announcements?index="
+           "equities&from_date=%s&to_date=%s" % (
+               (today - datetime.timedelta(days=10)).strftime("%d-%m-%Y"),
+               today.strftime("%d-%m-%Y")))
+    data, err = SESSION.fetch(url, "https://www.nseindia.com/companies-"
+                              "listing/corporate-filings-announcements",
+                              timeout=40)
+    if isinstance(data, list):
+        for r in data:
+            s = str(r.get("symbol") or "").upper()
+            if s not in mine:
+                continue
+            text = "%s %s" % (r.get("desc") or "", r.get("attchmntText") or "")
+            if not AHEAD_HOT.search(text):
+                continue
+            k, cls = _ahead_kind(text)
+            if not k:
+                continue
+            body = re.sub(r"^.{0,120}?has informed the Exchange (that|about|"
+                          r"regarding)?\s*", "", str(r.get("attchmntText")
+                                                     or r.get("desc") or ""),
+                          flags=re.I)
+            filed = _isodate(r.get("an_dt") or "")
+            add(s, k, cls, "", body, "NSE filing", r.get("attchmntFile"),
+                filed)
+    else:
+        errs.append("filings: %s" % (err or "NSE sent nothing"))
+    # 4. the news: "X likely to sell stake via block deal"
+    terms = {}
+    for s in mine:
+        try:
+            tt, _n = share_terms(s)
+        except Exception:
+            tt = [s]
+        co = m24_names().get(s) or ""
+        words = _co_norm(co).split()
+        if words:
+            need = m24_need(words)
+            if len(need) >= 4:
+                tt = list(tt) + [need]
+        terms[s] = [x for x in tt if len(x) >= 3]
+    seen = set()
+    for q in AHEAD_NEWS_Q:
+        try:
+            items = google_news(q, 15)
+        except Exception:
+            items = []
+        for it in items:
+            t = it.get("title") or ""
+            src = str(it.get("source") or "")
+            if src and t.endswith(" - " + src):
+                t = t[:-len(src) - 3]       # "... - Kotak Neo" is the source
+            if (it.get("age") if it.get("age") is not None else 99) > 72 or \
+                    title_key(t) in seen or not AHEAD_HOT.search(t):
+                continue
+            seen.add(title_key(t))
+            k, cls = _ahead_kind(t)
+            if not k:
+                continue
+            # done already, or still to come?
+            k = k + (" - likely" if AHEAD_SOON.search(t) else
+                     " - reported done")
+            for s, tt in terms.items():
+                if s in AHEAD_NO_TICKER:
+                    continue
+                if any(_ahead_near(t, x) for x in tt):
+                    add(s, k or "In the news", cls or "supply", "", t,
+                        it.get("source") or "News", it.get("link"),
+                        (datetime.datetime.now() - datetime.timedelta(
+                            hours=it.get("age") or 0)).date().isoformat())
+        time.sleep(0.3)
+    uniq, news_seen = {}, set()
+    for r in rows:
+        if r["src"] not in ("NSE filing", "NSE board meetings",
+                            "NSE corporate actions"):
+            nk = (r["sym"], r["kind"])
+            if nk in news_seen:
+                continue                     # one headline per event
+            news_seen.add(nk)
+        uniq.setdefault(r["id"], r)
+    rows = list(uniq.values())
+    rows.sort(key=lambda r: (0 if r["cls"] in ("supply", "dilution") and
+                             not r["when"] else 1, r["when"] or "9999",
+                             "" if r["when"] else
+                             "".join(chr(255 - ord(c)) for c in r["filed"]),
+                             r["sym"]))
+    return {"ok": True, "rows": rows, "errors": errs,
+            "watching": len(mine), "held": len(held),
+            "readAt": time.strftime("%d %b %Y %H:%M")}
+
+
+def mkt_ahead():
+    """Read at most every 30 minutes, in the background."""
+    fresh = AHEAD["out"] and time.time() - AHEAD["at"] < 1800
+    if not fresh and not AHEAD["busy"]:
+        AHEAD["busy"] = True
+
+        def work():
+            try:
+                out = _ahead_make()
+                AHEAD.update(out=out, at=time.time())
+            except Exception as e:
+                if not AHEAD["out"]:
+                    AHEAD["out"] = {"ok": False, "error": "could not fetch "
+                                    "the latest (%s)" % str(e)[:80]}
+            finally:
+                AHEAD["busy"] = False
+        threading.Thread(target=work, daemon=True).start()
+    if AHEAD["out"]:
+        return dict(AHEAD["out"], busy=AHEAD["busy"])
+    return {"ok": False, "busy": True, "error": "Reading NSE's filings, "
+            "board meetings and the news - this takes about a minute the "
+            "first time."}
+
+
+# ---- the index box for every index on the strip ----
+M24_ALLIDX = {"at": 0, "rows": {}}
+
+
+def m24_allindices():
+    if time.time() - M24_ALLIDX["at"] < 60 and M24_ALLIDX["rows"]:
+        return M24_ALLIDX["rows"]
+    data, _e = IDX_SESSION.fetch("https://www.nseindia.com/api/allIndices",
+                                 LIVE_PAGE)
+    rows = {}
+    for r in ((data or {}).get("data") or []) if isinstance(data, dict) \
+            else []:
+        if r.get("index"):
+            # the time NSE's figures are for (a closed market's last close)
+            rows[str(r["index"]).upper()] = dict(r, asOf=data.get(
+                "timestamp") or "")
+    if rows:
+        M24_ALLIDX.update(at=time.time(), rows=rows)
+    return rows
+
+
+M24_INDIAN = ("SENSEX", "INDIA VIX")
+
+
+def index_box(name):
+    """The index box: the NSE's own figures for an NSE index (members with
+    their weight and how much each moved the index, breadth, PE / PB /
+    dividend yield, 52-week range); for every other index the box says
+    plainly which parts exist (its chart and returns are added by the page
+    from the strip's own history)."""
+    up = str(name or "").upper().strip()[:40]
+    nse_like = up.startswith("NIFTY") or up in ("BANKNIFTY", "FINNIFTY",
+                                                "MIDCAP", "SMALLCAP")
+    if not nse_like and up not in M24_INDIAN:
+        return {"ok": True, "name": up, "kind": "world"}
+    out = dict(index_info(name))
+    out["kind"] = "nse" if out.get("index") else "india"
+    ix = out.get("index") or ("INDIA VIX" if up == "INDIA VIX" else "")
+    allx = m24_allindices()
+    row = allx.get(ix) or (allx.get("NIFTY FINANCIAL SERVICES") if ix ==
+                           "NIFTY FIN SERVICE" else None)
+    if row:
+        out["stats"] = {k: row.get(k) for k in (
+            "last", "variation", "percentChange", "open", "high", "low",
+            "previousClose", "yearHigh", "yearLow", "pe", "pb", "dy",
+            "perChange30d", "perChange365d", "oneWeekAgoVal",
+            "oneMonthAgoVal", "oneYearAgoVal", "previousDay", "asOf")}
+    if out["kind"] == "nse" and out.get("all"):
+        mem = out["all"]
+        tot = sum(m.get("ffmc") or 0 for m in mem)
+        prev = to_number((row or {}).get("previousClose"))
+        mine = my_symbols()
+        lst = []
+        for m in mem:
+            w = (m.get("ffmc") or 0) / tot * 100 if tot else None
+            pts = prev * w / 100 * m["pct"] / 100 if prev and w else None
+            lst.append({"sym": m["sym"], "pct": m["pct"], "ltp": m.get("ltp"),
+                        "w": round(w, 2) if w is not None else None,
+                        "pts": round(pts, 1) if pts is not None else None,
+                        "mine": m["sym"] in mine,
+                        "hi52": m.get("hi52"), "near": m.get("near")})
+        lst.sort(key=lambda x: -(x["w"] or 0))
+        out["list"] = lst
+        out["weightsNote"] = ("Weights worked out from each share's free-"
+                              "float market value as NSE sends it now; NSE's "
+                              "official weights are fixed at each review, so "
+                              "they differ a little.")
+    out.pop("all", None)
+    return out
+
+
+# ---- 20.24: everything "advanced" for ONE share (the chart's Advanced
+# button, the company box). GET /api/shareinsight?sym=X. The shape is kept
+# stable (see report.md); a part that could not be read is null and its
+# reason is in notes - never another share's data.
+M24_PIT = {"at": 0, "rows": None}
+INSIGHT_CACHE = {}
+
+
+def _m24_pit_all():
+    if M24_PIT["rows"] is not None and time.time() - M24_PIT["at"] < 1800:
+        return M24_PIT["rows"], ""
+    data, err = SESSION.fetch("https://www.nseindia.com/api/corporates-pit-gg"
+                              "?index=equities", "https://www.nseindia.com/"
+                              "companies-listing/corporate-filings-insider-"
+                              "trading", timeout=40)
+    got = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(got, list):
+        return None, err or "NSE sent nothing"
+    M24_PIT.update(at=time.time(), rows=got)
+    return got, ""
+
+
+def _m24_bhav(day):
+    """{sym: (open, high, low, close, volume, delivery %)} from NSE's
+    end-of-day file of one day (kept for the last 12 days read); None when
+    the file is not there (not published yet, or no answer)."""
+    k = day.isoformat()
+    if k in M24_DELIV:
+        return M24_DELIV[k]
+    url = ("https://nsearchives.nseindia.com/products/content/"
+           "sec_bhavdata_full_%s.csv" % day.strftime("%d%m%Y"))
+    try:
+        raw = urllib.request.urlopen(urllib.request.Request(
+            url, headers={"User-Agent": "Mozilla/5.0"}), timeout=25).read()
+    except Exception:
+        return None
+    lines = raw.decode("utf-8", "replace").splitlines()
+    if len(lines) < 10:
+        return None
+    head = [h.strip() for h in lines[0].split(",")]
+    mp = {}
+    for ln in lines[1:]:
+        m = dict(zip(head, [x.strip() for x in ln.split(",")]))
+        if m.get("SERIES") in ("EQ", "BE", "BZ"):
+            mp[m.get("SYMBOL", "").upper()] = (
+                to_number(m.get("OPEN_PRICE")), to_number(m.get("HIGH_PRICE")),
+                to_number(m.get("LOW_PRICE")), to_number(m.get("CLOSE_PRICE")),
+                to_number(m.get("TTL_TRD_QNTY")) or 0,
+                to_number(m.get("DELIV_PER")))
+    with M24_LOCK:
+        M24_DELIV[k] = mp
+        if len(M24_DELIV) > 12:
+            for old in sorted(M24_DELIV)[:-12]:
+                M24_DELIV.pop(old, None)
+    return mp
+
+
+def _m24_delivery(sym, notes):
+    today = datetime.date.today()
+    days, d = [], today
+    if is_trading_day(today) and datetime.datetime.now().hour >= 18:
+        days.append(today)
+    while len(days) < 6:
+        d = prior_trading_day(d)
+        days.append(d)
+    got = []
+    for day in days:
+        mp = _m24_bhav(day)
+        if mp is None:
+            continue
+        if mp.get(sym) and mp[sym][5] is not None:
+            got.append((day.isoformat(), mp[sym][5]))
+        if len(got) >= 5:
+            break
+    if not got:
+        notes.append("delivery: NSE's daily file could not be read, or the "
+                     "share was not traded")
+        return None
+    return {"pct": got[0][1], "date": got[0][0],
+            "avg": round(sum(p for _d, p in got) / len(got), 2)
+            if len(got) > 1 else None, "avgDays": len(got),
+            "days": [{"date": a, "pct": b} for a, b in got]}
+
+
+def _m24_ahead_for(sym, notes):
+    """Board meetings, corporate actions and fund-raising / stake-sale
+    filings of this one share, from NSE, and the news of the last 3 days."""
+    today = datetime.date.today()
+    ref = "https://www.nseindia.com/get-quotes/equity?symbol=" + Q(sym)
+    out = []
+    rows, err = _nse_rows("https://www.nseindia.com/api/corporate-board-"
+                          "meetings?index=equities&symbol=" + Q(sym), ref)
+    if rows is None:
+        notes.append("board meetings: " + (err or "no answer"))
+    for r in rows or []:
+        if str(r.get("bm_symbol") or "").upper() != sym:
+            continue
+        when = _isodate(r.get("bm_date") or "")
+        if not when or when < today.isoformat():
+            continue
+        desc = re.sub(r"^.{0,120}?has informed the Exchange about ", "",
+                      str(r.get("bm_desc") or ""), flags=re.I)
+        k, cls = _ahead_kind(str(r.get("bm_purpose") or "") + " " + desc)
+        out.append({"date": when, "what": desc or str(r.get("bm_purpose")),
+                    "kind": "Board meeting" + (": " + k if k else ""),
+                    "cls": cls or "date", "src": "NSE board meetings"})
+    rows, err = _nse_rows("https://www.nseindia.com/api/corporates-"
+                          "corporateActions?index=equities&symbol=" + Q(sym),
+                          ref)
+    if rows is None:
+        notes.append("corporate actions: " + (err or "no answer"))
+    for r in rows or []:
+        if str(r.get("symbol") or "").upper() != sym:
+            continue
+        ex = _isodate(r.get("exDate") or "")
+        if not ex or ex < today.isoformat():
+            continue
+        rec = r.get("recDate") or ""
+        out.append({"date": ex, "what": "%s%s" % (
+            r.get("subject") or "", " (record date %s)" % rec
+            if rec not in ("", "-") else ""), "kind": "Ex-date",
+            "cls": "money", "src": "NSE corporate actions"})
+    rows, err = _nse_rows("https://www.nseindia.com/api/corporate-"
+                          "announcements?index=equities&symbol=%s&from_date=%s"
+                          "&to_date=%s" % (Q(sym), (today - datetime.timedelta(
+                              days=10)).strftime("%d-%m-%Y"),
+                              today.strftime("%d-%m-%Y")), ref)
+    if rows is None:
+        notes.append("filings: " + (err or "no answer"))
+    for r in rows or []:
+        if str(r.get("symbol") or "").upper() != sym:
+            continue
+        text = "%s %s" % (r.get("desc") or "", r.get("attchmntText") or "")
+        k, cls = _ahead_kind(text) if AHEAD_HOT.search(text) else ("", "")
+        if not k:
+            continue
+        out.append({"date": None, "filed": _isodate(r.get("an_dt") or ""),
+                    "what": re.sub(r"^.{0,120}?has informed the Exchange "
+                                   r"(that|about|regarding)?\s*", "",
+                                   str(r.get("attchmntText") or ""),
+                                   flags=re.I)[:300],
+                    "kind": k, "cls": cls, "src": "NSE filing",
+                    "link": r.get("attchmntFile") or ""})
+    co = m24_names().get(sym) or ""
+    words = _co_norm(co).split()
+    if words:
+        need = m24_need(words)
+        for it in google_news('"%s" block deal OR stake sale OR OFS OR QIP '
+                              'when:3d' % " ".join(words[:2]), 10):
+            t = it.get("title") or ""
+            if (it.get("age") or 99) > 72 or not AHEAD_HOT.search(t):
+                continue
+            src = str(it.get("source") or "")
+            if src and t.endswith(" - " + src):
+                t = t[:-len(src) - 3]
+            if not (_ahead_near(t, need) or (sym not in AHEAD_NO_TICKER and
+                                             _ahead_near(t, sym))):
+                continue
+            k, cls = _ahead_kind(t)
+            if not k:
+                continue
+            k += " - likely" if AHEAD_SOON.search(t) else " - reported done"
+            out.append({"date": None, "what": t, "kind": k,
+                        "cls": cls or "supply", "src": it.get("source") or
+                        "News", "link": it.get("link") or ""})
+    out.sort(key=lambda r: (r["date"] is not None, r["date"] or ""))
+    return out
+
+
+def _m24_stars_for(sym, out, notes):
+    """The well-known investors (Trendlyne) holding the share - only when
+    NSE's filings cannot be read."""
+    if STARSD["data"] is None:
+        try:
+            mkt_stars2()
+        except Exception:
+            pass
+    sd = STARSD["data"] or {}
+    if sd:
+        names = {}
+        try:
+            st = mkt_stars()
+            names = {r.get("url"): r.get("name") for r in st.get("rows") or []}
+        except Exception:
+            pass
+        bi = []
+        for url, det in sd.items():
+            for h in det.get("rows") or []:
+                if h.get("sym") != sym:
+                    continue
+                now, prev = h.get("now"), h.get("prev")
+                chg = (now - prev) if now and prev else h.get("chg")
+                change = "same" if now and not prev and h.get("chg") == 0 \
+                    else "new" if now and not prev else "sold" if prev and \
+                    not now else "increased" if (chg or 0) > 0 else \
+                    "reduced" if (chg or 0) < 0 else "same"
+                bi.append({"name": names.get(url) or re.sub(
+                    r"^.*/latest/|-portfolio/?$", "", url).replace("-", " ")
+                    .title(), "holdingPct": now, "prevPct": prev,
+                    "value": h.get("value"), "change": change,
+                    "quarter": (det.get("q") or [""])[0],
+                    "read": time.strftime("%Y-%m-%d", time.localtime(
+                        det.get("at", 0)))})
+        order = {"new": 0, "increased": 1, "reduced": 2, "sold": 3,
+                 "same": 4}
+        bi.sort(key=lambda b: (order[b["change"]], -(b["holdingPct"] or 0)))
+        out["bigInvestors"] = bi
+        if len(sd) < 20:
+            notes.append("big investors: only %d of the well-known investors'"
+                         " pages read so far - more are read in the "
+                         "background" % len(sd))
+    else:
+        notes.append("big investors: their portfolios are still being read "
+                     "(Trendlyne) - ask again in a few minutes")
+
+
+def share_insight(sym):
+    # pylint: disable=E1136,E1137  (a store is a dict once read; pylint only sees its first value, None)
+    sym = re.sub(r"[^A-Z0-9&_-]", "", str(sym or "").upper())[:20]
+    if not sym:
+        return {"ok": False, "error": "Which share?"}
+    known = m24_names()
+    if known and sym not in known:
+        # never an empty "nothing found" for a name NSE does not list
+        return {"ok": False, "sym": sym,
+                "error": "%s is not a share listed on NSE" % sym}
+    hit = INSIGHT_CACHE.get(sym)
+    if hit and time.time() - hit[0] < 900:
+        return hit[1]
+    notes = []
+    out = {"ok": True, "sym": sym, "name": m24_names().get(sym) or "",
+           "at": time.strftime("%Y-%m-%d %H:%M"), "fiiDii": None,
+           "bigInvestors": None, "deals": None, "insider": None,
+           "delivery": None, "shareholding": None, "ahead": None,
+           "notes": notes}
+    # FII / DII and the shareholding, quarter by quarter (Screener)
+    data = _instq_data()
+    x = data.get(sym)
+    if not x or not x.get("q") or time.time() - x.get("at", 0) > 5 * 86400:
+        got, err = _instq_read(sym)
+        if got:
+            x = dict(got, at=time.time(), read=time.strftime("%Y-%m-%d"))
+            with INSTQ["lock"]:
+                data[sym] = x
+        elif not (x and x.get("q")):
+            x = None
+            notes.append("shareholding: Screener did not give it (%s)" % err)
+    if x:
+        q = x["q"]
+
+        def at(a, i):
+            return a[i] if a and i < len(a) else None
+        fd = []
+        for i, qq in enumerate(q):
+            f, d_ = at(x.get("fii"), i), at(x.get("dii"), i)
+            pf = at(x.get("fii"), i - 1) if i else None
+            pd = at(x.get("dii"), i - 1) if i else None
+            fd.append({"quarter": qq, "fii": f, "dii": d_,
+                       "fiiChange": round(f - pf, 2) if f is not None and
+                       pf is not None else None,
+                       "diiChange": round(d_ - pd, 2) if d_ is not None and
+                       pd is not None else None})
+        out["fiiDii"] = fd
+        out["shareholding"] = [{"quarter": qq,
+                                "promoters": at(x.get("prom"), i),
+                                "fii": at(x.get("fii"), i),
+                                "dii": at(x.get("dii"), i),
+                                "public": at(x.get("pub"), i)}
+                               for i, qq in enumerate(q)]
+        out["shareholdingRead"] = x.get("read")
+    # the big investors holding it (Trendlyne's superstar portfolios)
+    # the big investors holding it: every holder of 1% or more named in
+    # the share's own filings with NSE, this quarter against the one
+    # before; Trendlyne's well-known investors only if those cannot be read
+    sx = _shph_data().get(sym)
+    if not sx or sx.get("now") is None or \
+            time.time() - sx.get("at", 0) > 86400:
+        got, err = _shph_read(sym, sx)
+        if got is not None:
+            sx = dict(got, at=time.time())
+            shd = _shph_data()
+            with SHPH["lock"]:
+                shd[sym] = sx
+        elif not (sx and sx.get("now") is not None):
+            sx = None
+            notes.append("big investors: the shareholding filings could "
+                         "not be read from NSE (%s)" % err)
+    if sx and not M24_DELIV:
+        try:
+            _m24_bhav(prior_trading_day(datetime.date.today()))
+        except Exception:
+            pass
+    if sx:
+        out["bigInvestors"] = shph_investors(sym, sx)
+        out["bigInvestorsFrom"] = ("NSE shareholding pattern, quarter "
+                                   "ended %s" % (sx.get("q") or ["?"])[0])
+        if not sx.get("q"):
+            notes.append("big investors: no quarterly shareholding "
+                         "filing found at NSE")
+        elif sx.get("prev") is None:
+            notes.append("big investors: the quarter before was not "
+                         "filed, so no change can be shown")
+    else:
+        _m24_stars_for(sym, out, notes)
+    # bulk and block deals (NSE, 10 days), one line per trade
+    dl = mkt_deals()
+    if dl.get("ok"):
+        out["deals"] = [{"date": t["date"], "kind": " + ".join(t["kinds"]),
+                         "buyer": ", ".join(t["buyers"]) or None,
+                         "seller": ", ".join(t["sellers"]) or None,
+                         "qty": t["qty"], "price": t["price"],
+                         "value": t["value"]}
+                        for t in dl.get("trades") or [] if t["sym"] == sym]
+        out["dealsFrom"] = dl.get("from")
+    else:
+        notes.append("deals: " + (dl.get("error") or "could not fetch the "
+                                                       "latest"))
+    # insider trades (PIT filings, NSE), with what each filing reports
+    pit, err = _m24_pit_all()
+    if pit is None:
+        notes.append("insider trades: could not fetch the latest (%s)" % err)
+    else:
+        ins, n_read = [], 0
+        for r in pit:
+            if str(r.get("symbol") or "").upper() != sym:
+                continue
+            filed = _isodate(r.get("broadcastDateTime") or "") or ""
+            u = str(r.get("xmlFileName") or "")
+            if u and n_read < 8:
+                try:
+                    if u not in PIT_XML:
+                        n_read += 1
+                        PIT_XML[u] = pit_xml_rows(_tt_get(u, timeout=20))
+                    ins += [dict(y, filed=filed) for y in PIT_XML[u]]
+                    continue
+                except Exception:
+                    pass
+            ins.append({"who": None, "role": None, "type": None, "qty": None,
+                        "value": None, "date": None, "filed": filed,
+                        "note": "the filing's details could not be read"})
+        out["insider"] = ins[:30]
+        if not ins:
+            notes.append("insider trades: none filed in what NSE lists now "
+                         "(about the last two weeks)")
+    # delivery %
+    out["delivery"] = _m24_delivery(sym, notes)
+    # what is coming up
+    try:
+        out["ahead"] = _m24_ahead_for(sym, notes)
+    except Exception as e:
+        notes.append("coming up: %s" % str(e)[:80])
+    INSIGHT_CACHE[sym] = (time.time(), out)
+    if len(INSIGHT_CACHE) > 80:
+        for k in sorted(INSIGHT_CACHE, key=lambda k: INSIGHT_CACHE[k][0])[:30]:
+            INSIGHT_CACHE.pop(k, None)
+    return out
+
+
 MKT_KINDS = {"fiidii": mkt_fiidii, "deals": mkt_deals,
              "insider": mkt_insider, "delivery": mkt_delivery,
-             "heat": mkt_heatmap, "stars": mkt_stars}
+             "heat": mkt_heatmap, "stars": mkt_stars2,
+             # 20.24: events ahead, FII / DII by quarter, TV calls
+             "ahead": mkt_ahead, "instq": mkt_instq,
+             "tvscore": mkt_tvscore}
 
 
 # =========================================================================
@@ -31208,6 +36325,21 @@ RECOTRACK_SEEN = {"once": False}
 
 # what each version added, shown once after an update and in Diagnostics
 WHATS_NEW = {
+    "20.24": [
+        "Every news box is yours to choose: up to 12, any subject (pick one, or type or speak your own), full box or one-line strip, in any order - Profile → News boxes, and on the phone",
+        "📰 Newspaper: all your news as a real newspaper - 2-3 lines about each story, pictures, two pages side by side, page flip, Download as PDF",
+        "Your own box: News that affects my business and property (West Bengal / Kolkata land, building and property rules) - highlighted with 🏠 and sent to your phone",
+        "Per-share FII/DII and big investors, and an ADVANCED button in the chart; warnings before bulk/block deals and events; one line per deal with buyer and seller",
+        "Chart: each indicator's values at the top of its own pane, a plain-sentence Time Machine, a neutral AI view, the broker-call box, max pain and OI change in F&O",
+        "One Advanced tools button (Screener, Backtest, Time Machine); options strategy inside the F&O box",
+        "Every box: Back, Esc, ✕, move anywhere, and changes in the Undo list; a second click closes any menu",
+        "TV: a small player you can move, with play/pause, ±10 s, full screen and an arrow to make it big",
+        "Notifications without the ntfy app (Chrome/Edge on a computer, iPhone with iOS 16.4 or later); ntfy stays for older phones",
+        "Buy/Sell in the hover box on a share's name opens Zerodha's own order window (free Kite Publisher)",
+        "The app opens the dashboard in its own window and stops by itself about 2 minutes after the last tab is closed - no Stop button, no Terminal",
+        "Backup AIs when Gemini fails; GitHub backup fixed; closed markets show the last close with its date, never as 'now'",
+        "History opens with Touch ID or your password",
+    ],
     "20.23": [
         "Messages: groups (👥 New group), ✓✓ when seen, pin, mute, search, edit or delete for everyone within 5 minutes, the unread count on 💬",
         "💡 Feature requests that only the administrator gets; the administrator sends updates with one message (Install), and makes a reset code for a forgotten password",
